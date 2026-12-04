@@ -964,12 +964,14 @@ async def test_update_data_includes_first_amsterdam_month_hours(auth_mock):
         {"startDate": "2026-06-30T22:00:00.000Z", "usage": 0.05},
         {"startDate": "2026-06-30T23:00:00.000Z", "usage": 0.1},
     ]
+    # The last hour of June arrives late and only feeds the statistics.
+    import_tail = [{"startDate": "2026-06-30T21:00:00.000Z", "usage": 5.0}]
     urls = []
 
     async def mock_fetch_side_effect(url, token):
         urls.append(url)
         if "electricity/cache" in url and "interval=HOUR" in url:
-            return {"data": import_rows}
+            return {"data": import_tail + import_rows}
         if "production/cache" in url and "interval=HOUR" in url:
             return {"data": export_rows}
         if "electricity/cache" in url and "interval=MONTH" in url:
@@ -1023,7 +1025,7 @@ async def test_update_data_includes_first_amsterdam_month_hours(auth_mock):
     ]
     assert hourly_cache_urls
     assert all(
-        "startDate=2026-06-30T22:00:00.000Z" in url
+        "startDate=2026-06-23T22:00:00.000Z" in url
         and "endDate=2026-07-31T21:59:59.999Z" in url
         for url in hourly_cache_urls
     )
@@ -1044,7 +1046,14 @@ async def test_update_data_includes_first_amsterdam_month_hours(auth_mock):
     assert result["electricity_export_month_to_date_credit"] == pytest.approx(0.03)
     assert result["electricity_import_tariff_coverage"]["complete"] is True
     assert result["electricity_export_tariff_coverage"]["complete"] is True
-    assert insert_statistics.await_args.args[0] == import_rows
+    assert insert_statistics.await_args.args[0] == import_tail + import_rows
+    # The prior-month hour is valued with a tariff from the regular tariff fetch.
+    assert any(
+        "tarieven/electricity" in url and "startDate=2026-06-29" in url for url in urls
+    )
+    assert insert_statistics.await_args.kwargs[
+        "skip_missing_tariff_before"
+    ] == datetime.datetime(2026, 6, 30, 22, tzinfo=datetime.timezone.utc)
     assert insert_statistics.await_args.args[1] == export_rows
 
 
@@ -2901,6 +2910,8 @@ async def test_cost_statistics_repair_legacy_zero_tariff_rows(auth_mock):
     recorder = MagicMock()
 
     async def existing_statistics(*args):
+        if not isinstance(args[4], set):
+            return {}  # get_last_statistics fallback
         statistic_id = next(iter(args[4]))
         return {cost_id: old_rows} if statistic_id == cost_id else {}
 
@@ -3798,3 +3809,380 @@ async def test_kraken_token_exchange_auth_failed_propagates_config_entry_auth_fa
         fetch.side_effect = _april_account_cache
         with pytest.raises(coord_mod.ConfigEntryAuthFailed, match="Failed to get kraken token"):
             await coordinator._async_update_data()
+
+
+class _StatisticData:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+class _FakeRecorder:
+    """In-memory recorder that keeps external statistics across imports."""
+
+    def __init__(self, rows=None):
+        self.rows = {key: dict(value) for key, value in (rows or {}).items()}
+        self.writes = {}
+
+    async def async_add_executor_job(self, func, hass, *args):
+        if func is coord_mod.statistics_during_period:
+            start, end, statistic_ids = args[0], args[1], args[2]
+            return {
+                statistic_id: [
+                    {"start": when.timestamp(), **row}
+                    for when, row in sorted(self.rows.get(statistic_id, {}).items())
+                    if when >= start and (end is None or when < end)
+                ]
+                for statistic_id in statistic_ids
+                if self.rows.get(statistic_id)
+            }
+        assert func is coord_mod.get_last_statistics
+        stored = self.rows.get(args[1], {})
+        if not stored:
+            return {}
+        when = max(stored)
+        return {args[1]: [{"start": when.timestamp(), **stored[when]}]}
+
+    def add_statistics(self, hass, metadata, statistics):
+        self.writes.setdefault(metadata.statistic_id, []).extend(statistics)
+        stored = self.rows.setdefault(metadata.statistic_id, {})
+        for row in statistics:
+            stored[row.start] = {"state": row.state, "sum": row.sum}
+
+    async def insert(self, coordinator, import_rows, prices=None, **kwargs):
+        """Run one statistics import and return only what this run wrote."""
+        self.writes = {}
+        with (
+            patch.object(coord_mod, "get_instance", return_value=self),
+            patch.object(coord_mod, "StatisticData", _StatisticData),
+            patch.object(coord_mod, "StatisticMetaData", _StatisticData),
+            patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+            patch.object(
+                coord_mod, "async_add_external_statistics", side_effect=self.add_statistics
+            ),
+        ):
+            await coordinator._insert_statistics(
+                import_rows, [], prices or {}, [], {}, export_price_map={}, **kwargs
+            )
+        return self.writes
+
+
+_USAGE_ID = "anwb_energie_account:import_usage_12345"
+_COST_ID = "anwb_energie_account:import_cost_12345"
+
+
+def _utc(year, month, day, hour=0):
+    return datetime.datetime(year, month, day, hour, tzinfo=datetime.timezone.utc)
+
+
+def _hours(first, count, usage=1.0):
+    """Return hourly API rows starting at first."""
+    return [
+        {
+            "startDate": (first + datetime.timedelta(hours=offset)).strftime(
+                "%Y-%m-%dT%H:00:00.000Z"
+            ),
+            "usage": usage,
+        }
+        for offset in range(count)
+    ]
+
+
+def _stored(first, count, first_sum, state=1.0):
+    """Return stored rows whose sum rises by state from first_sum."""
+    return {
+        first + datetime.timedelta(hours=offset): {
+            "state": state,
+            "sum": first_sum + state * offset,
+        }
+        for offset in range(count)
+    }
+
+
+def _statistics_coordinator(auth_mock):
+    coordinator = ANWBConsumptionCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._account_number = "12345"
+    coordinator.hass = MagicMock()
+    return coordinator
+
+
+@pytest.mark.asyncio
+async def test_statistics_sum_continues_across_missing_day(auth_mock):
+    """The sum continues from the last stored row, not from 0, after a gap."""
+    recorder = _FakeRecorder({_USAGE_ID: _stored(_utc(2026, 10, 30, 23), 1, 6.0)})
+
+    writes = await recorder.insert(
+        _statistics_coordinator(auth_mock), _hours(_utc(2026, 11, 1), 2)
+    )
+
+    assert [row.sum for row in writes[_USAGE_ID]] == [7.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_statistics_upgrade_fills_missing_day_and_repairs_restart(auth_mock):
+    """A 1.5.1 install gets its missing last day and a continuous sum, once."""
+    coordinator = _statistics_coordinator(auth_mock)
+    recorder = _FakeRecorder(
+        {
+            _USAGE_ID: {
+                **_stored(_utc(2026, 11, 29), 24, 101.0),  # 29 Nov ends at 124
+                **_stored(_utc(2026, 12, 1), 24, 1.0),  # 1 Dec restarted at 0
+            }
+        }
+    )
+    api_rows = _hours(_utc(2026, 11, 29), 72)
+
+    writes = await recorder.insert(coordinator, api_rows)
+    second_run = await recorder.insert(coordinator, api_rows)
+
+    written = writes[_USAGE_ID]
+    assert written[0].start == _utc(2026, 11, 30)
+    assert [row.sum for row in written] == [125.0 + offset for offset in range(48)]
+    assert second_run == {}
+
+
+@pytest.mark.asyncio
+async def test_statistics_repair_restart_without_missing_rows(auth_mock):
+    """A restarted sum is repaired even when the missing day never arrives."""
+    recorder = _FakeRecorder(
+        {
+            _USAGE_ID: {
+                **_stored(_utc(2026, 12, 30, 23), 1, 6.0),
+                **_stored(_utc(2027, 1, 1), 2, 1.0),
+            }
+        }
+    )
+
+    writes = await recorder.insert(
+        _statistics_coordinator(auth_mock), _hours(_utc(2027, 1, 1), 2)
+    )
+
+    assert [row.sum for row in writes[_USAGE_ID]] == [7.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_statistics_keep_consistent_and_user_adjusted_rows(auth_mock):
+    """Rows that did not restart are left alone, also with an adjusted sum."""
+    coordinator = _statistics_coordinator(auth_mock)
+    consistent = _FakeRecorder({_USAGE_ID: _stored(_utc(2026, 10, 31, 23), 2, 6.0)})
+    adjusted = _FakeRecorder(
+        {
+            _USAGE_ID: {
+                **_stored(_utc(2026, 10, 31, 23), 1, 6.0),
+                **_stored(_utc(2026, 11, 1), 1, 107.0),
+            }
+        }
+    )
+
+    assert await consistent.insert(coordinator, _hours(_utc(2026, 11, 1), 1)) == {}
+    assert await adjusted.insert(coordinator, _hours(_utc(2026, 11, 1), 1)) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_rows_stored", [False, True])
+async def test_statistics_sum_continues_after_long_gap(auth_mock, later_rows_stored):
+    """After a gap longer than the lookback the sum continues from the last row."""
+    stored = _stored(_utc(2026, 11, 10), 1, 500.0)
+    if later_rows_stored:
+        stored.update(_stored(_utc(2026, 12, 1), 2, 1.0))
+    recorder = _FakeRecorder({_USAGE_ID: stored})
+
+    writes = await recorder.insert(
+        _statistics_coordinator(auth_mock), _hours(_utc(2026, 11, 30), 26)
+    )
+
+    assert [row.sum for row in writes[_USAGE_ID]] == [501.0 + offset for offset in range(26)]
+
+
+@pytest.mark.asyncio
+async def test_statistics_sum_continues_from_last_row_at_any_distance(auth_mock):
+    """Without rows in the deep lookback the newest stored row is the base."""
+    recorder = _FakeRecorder({_USAGE_ID: _stored(_utc(2026, 3, 1), 1, 50.0)})
+
+    writes = await recorder.insert(
+        _statistics_coordinator(auth_mock), _hours(_utc(2026, 11, 1), 1)
+    )
+
+    assert [row.sum for row in writes[_USAGE_ID]] == [51.0]
+
+
+@pytest.mark.asyncio
+async def test_statistics_ignore_repeated_hours(auth_mock):
+    """A repeated API hour is counted once and does not cause rewrites."""
+    coordinator = _statistics_coordinator(auth_mock)
+    recorder = _FakeRecorder()
+    api_rows = _hours(_utc(2026, 11, 1), 2) + _hours(_utc(2026, 11, 1), 1, usage=3.0)
+
+    writes = await recorder.insert(coordinator, api_rows)
+    second_run = await recorder.insert(coordinator, api_rows)
+
+    assert [(row.state, row.sum) for row in writes[_USAGE_ID]] == [(3.0, 3.0), (1.0, 4.0)]
+    assert second_run == {}
+
+
+@pytest.mark.asyncio
+async def test_cost_statistics_skip_and_backfill_prior_month_tariff_gap(auth_mock):
+    """A prior-month hour without a tariff must not hold back the current month."""
+    coordinator = _statistics_coordinator(auth_mock)
+    month_start = _utc(2026, 11, 30, 23)
+    api_rows = _hours(_utc(2026, 11, 30, 22), 2)
+    current_price = {"2026-11-30T23:00:00.000Z": 20.0}
+    all_prices = {**current_price, "2026-11-30T22:00:00.000Z": 10.0}
+
+    held_back = await _FakeRecorder().insert(coordinator, api_rows, current_price)
+    recorder = _FakeRecorder()
+    skipped = await recorder.insert(
+        coordinator, api_rows, current_price, skip_missing_tariff_before=month_start
+    )
+    backfilled = await recorder.insert(
+        coordinator, api_rows, all_prices, skip_missing_tariff_before=month_start
+    )
+
+    assert _COST_ID not in held_back
+    assert [(row.start.hour, row.sum) for row in skipped[_COST_ID]] == [(23, 0.2)]
+    assert [(row.start.hour, row.sum) for row in backfilled[_COST_ID]] == [
+        (22, 0.1),
+        (23, pytest.approx(0.3)),
+    ]
+    assert [row.start.hour for row in skipped[_USAGE_ID]] == [22, 23]
+
+
+@pytest.mark.asyncio
+async def test_cost_rewrite_keeps_stored_prior_month_hour_without_tariff(auth_mock):
+    """A rewrite that passes a stored hour without a tariff keeps later sums right."""
+    coordinator = _statistics_coordinator(auth_mock)
+    month_start = _utc(2026, 11, 30, 23)
+    recorder = _FakeRecorder(
+        {
+            _COST_ID: {
+                _utc(2026, 11, 28): {"state": 0.1, "sum": 100.0},
+                _utc(2026, 11, 30): {"state": 0.3, "sum": 100.3},
+                _utc(2026, 12, 1): {"state": 0.25, "sum": 100.55},
+            }
+        }
+    )
+    api_rows = [
+        {"startDate": "2026-11-28T00:00:00.000Z", "usage": 1.0},
+        {"startDate": "2026-11-29T00:00:00.000Z", "usage": 1.0},
+        {"startDate": "2026-11-30T00:00:00.000Z", "usage": 1.0},
+        {"startDate": "2026-12-01T00:00:00.000Z", "usage": 1.0},
+    ]
+    prices = {
+        "2026-11-28T00:00:00.000Z": 10.0,
+        "2026-11-29T00:00:00.000Z": 20.0,
+        "2026-12-01T00:00:00.000Z": 25.0,
+    }
+
+    await recorder.insert(coordinator, api_rows, prices, skip_missing_tariff_before=month_start)
+
+    assert [row["sum"] for _, row in sorted(recorder.rows[_COST_ID].items())] == pytest.approx(
+        [100.0, 100.2, 100.5, 100.75]
+    )
+
+
+@pytest.mark.asyncio
+async def test_statistics_repair_restart_on_zero_usage_hour(auth_mock):
+    """A restart on an hour without usage, such as night-time export, is repaired."""
+    recorder = _FakeRecorder(
+        {
+            _USAGE_ID: {
+                _utc(2026, 11, 29, 23): {"state": 1.0, "sum": 6.0},
+                _utc(2026, 12, 1): {"state": 0.0, "sum": 0.0},
+                _utc(2026, 12, 1, 1): {"state": 1.0, "sum": 1.0},
+            }
+        }
+    )
+    api_rows = _hours(_utc(2026, 12, 1), 1, usage=0.0) + _hours(_utc(2026, 12, 1, 1), 1)
+
+    writes = await recorder.insert(_statistics_coordinator(auth_mock), api_rows)
+
+    assert [row.sum for row in writes[_USAGE_ID]] == [6.0, 7.0]
+
+
+def test_statistics_query_starts_seven_local_days_before_month():
+    """The hourly query reaches into the prior month, except across a year."""
+    amsterdam = ZoneInfo("Europe/Amsterdam")
+
+    assert (
+        coord_mod._statistics_query_start(datetime.datetime(2026, 12, 4, 10, tzinfo=amsterdam))
+        == "2026-11-23T23:00:00.000Z"
+    )
+    # April starts in summer time, the query start is still in winter time.
+    assert (
+        coord_mod._statistics_query_start(datetime.datetime(2027, 4, 2, 10, tzinfo=amsterdam))
+        == "2027-03-24T23:00:00.000Z"
+    )
+    # Sensors must not depend on a query that starts before 1 January.
+    assert (
+        coord_mod._statistics_query_start(datetime.datetime(2027, 1, 1, 0, 30, tzinfo=amsterdam))
+        == "2026-12-31T23:00:00.000Z"
+    )
+
+
+def test_prior_year_tail_boundaries_only_early_in_january():
+    """December rows are requested separately, with the prior contract year."""
+    amsterdam = ZoneInfo("Europe/Amsterdam")
+
+    assert coord_mod._prior_year_tail_boundaries(
+        datetime.datetime(2027, 1, 7, 23, tzinfo=amsterdam)
+    ) == (
+        "2026-12-24T23:00:00.000Z",
+        "2026-12-31T22:59:59.999Z",
+        "2025-12-31T23:00:00.000Z",
+    )
+    assert (
+        coord_mod._prior_year_tail_boundaries(datetime.datetime(2027, 1, 8, tzinfo=amsterdam))
+        is None
+    )
+    assert (
+        coord_mod._prior_year_tail_boundaries(datetime.datetime(2026, 12, 1, tzinfo=amsterdam))
+        is None
+    )
+
+
+def test_split_rows_at_keeps_unparseable_rows_in_current_month():
+    """Rows without a usable start date are treated as current-month rows."""
+    boundary = datetime.datetime(2026, 11, 30, 23, tzinfo=datetime.timezone.utc)
+    tail_row = {"startDate": "2026-11-30T22:00:00.000Z", "usage": 1.0}
+    first_row = {"startDate": "2026-11-30T23:00:00.000Z", "usage": 2.0}
+    broken_row = {"usage": 3.0}
+
+    assert coord_mod._split_rows_at([tail_row, first_row, broken_row], boundary) == (
+        [tail_row],
+        [first_row, broken_row],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("december_fails", [None, RuntimeError, coord_mod.KrakenTokenExpired])
+async def test_prior_year_tail_is_isolated_from_sensor_queries(auth_mock, december_fails):
+    """A failing December query only costs statistics rows, never the update."""
+    coordinator = _statistics_coordinator(auth_mock)
+    coordinator._kraken_token = "token"
+    december_row = {"startDate": "2026-12-31T22:00:00.000Z", "usage": 1.0}
+    january_row = {"startDate": "2026-12-31T23:00:00.000Z", "usage": 1.0}
+    urls = []
+
+    async def fetch(url, token):
+        urls.append(url)
+        if december_fails:
+            raise december_fails("rejected")
+        return {"data": [december_row, january_row]}
+
+    now = datetime.datetime(2027, 1, 2, 10, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    with patch.object(coordinator, "_async_fetch_data", side_effect=fetch):
+        tail = await coordinator._async_fetch_prior_year_tail(
+            now, has_gas=False, month_start=_utc(2026, 12, 31, 23)
+        )
+        later = await coordinator._async_fetch_prior_year_tail(
+            now.replace(month=2), has_gas=False, month_start=_utc(2027, 1, 31, 23)
+        )
+
+    assert len(urls) == 2
+    assert all(
+        "startDate=2026-12-24T23:00:00.000Z" in url
+        and "contractStartDate=2025-12-31T23:00:00.000Z" in url
+        for url in urls
+    )
+    expected = [] if december_fails else [december_row]
+    assert tail == {"electricity": expected, "production": expected, "gas": []}
+    assert later == {"electricity": [], "production": [], "gas": []}

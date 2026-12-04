@@ -123,6 +123,60 @@ def _account_cache_query_boundaries(now: datetime) -> tuple[str, str, str]:
     )
 
 
+STATISTICS_TAIL_DAYS = 7
+
+
+def _statistics_query_start(now: datetime) -> str:
+    """Return the UTC start of the hourly account-cache query.
+
+    ANWB delivers a day's usage the day after, so the last day of a month only
+    arrives once the month has ended. The hourly query therefore starts a few
+    days before the current month. Rows before the month start feed the
+    statistics import only, never the month-to-date sensors.
+
+    In January the query starts at the month start: a query that starts before
+    1 January is unverified against the ANWB API, and the sensors must not
+    depend on it. See _prior_year_tail_boundaries.
+    """
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if now.month == 1:
+        return _format_account_cache_datetime(month_start)
+    return _format_account_cache_datetime(month_start - timedelta(days=STATISTICS_TAIL_DAYS))
+
+
+def _prior_year_tail_boundaries(now: datetime) -> tuple[str, str, str] | None:
+    """Return UTC start, end and contract start for the December statistics tail.
+
+    Only during the first days of January, when the last days of December can
+    still arrive. Returns None otherwise.
+    """
+    if now.month != 1 or now.day > STATISTICS_TAIL_DAYS:
+        return None
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (
+        _format_account_cache_datetime(month_start - timedelta(days=STATISTICS_TAIL_DAYS)),
+        _format_account_cache_datetime(_as_utc(month_start) - timedelta(milliseconds=1)),
+        _format_account_cache_datetime(month_start.replace(year=month_start.year - 1)),
+    )
+
+
+def _split_rows_at(
+    rows: list[dict[str, Any]],
+    boundary: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split API rows into those starting before the boundary and the rest.
+
+    Rows without a parseable start date stay in the second list, so they are
+    treated exactly as before the query was widened.
+    """
+    before: list[dict[str, Any]] = []
+    rest: list[dict[str, Any]] = []
+    for row in rows:
+        start = _parse_api_datetime(row.get("startDate"))
+        (before if start is not None and start < boundary else rest).append(row)
+    return before, rest
+
+
 def _provider_tariff_dates_for_local_day(local_day: date) -> tuple[date, ...]:
     """Return UTC calendar dates containing a Home Assistant local day."""
     local_tz = _configured_time_zone()
