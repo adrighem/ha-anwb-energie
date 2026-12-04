@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.2](https://github.com/adrighem/ha-anwb-energie/compare/v1.5.1...v1.5.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* import the last day of each month and keep statistics sum continuous (fixes [#43](https://github.com/adrighem/ha-anwb-energie/issues/43)) ([#45](https://github.com/adrighem/ha-anwb-energie/issues/45)) ([8637f5c](https://github.com/adrighem/ha-anwb-energie/commit/8637f5c5c253fc6c27ccc437d4536e8543545fa2))
+
 ## [1.5.1](https://github.com/adrighem/ha-anwb-energie/compare/v1.5.0...v1.5.1) (2026-10-24)
 
 
