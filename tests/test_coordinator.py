@@ -4046,6 +4046,58 @@ async def test_cost_statistics_skip_and_backfill_prior_month_tariff_gap(auth_moc
     assert [row.start.hour for row in skipped[_USAGE_ID]] == [22, 23]
 
 
+@pytest.mark.asyncio
+async def test_cost_rewrite_keeps_stored_prior_month_hour_without_tariff(auth_mock):
+    """A rewrite that passes a stored hour without a tariff keeps later sums right."""
+    coordinator = _statistics_coordinator(auth_mock)
+    month_start = _utc(2026, 11, 30, 23)
+    recorder = _FakeRecorder(
+        {
+            _COST_ID: {
+                _utc(2026, 11, 28): {"state": 0.1, "sum": 100.0},
+                _utc(2026, 11, 30): {"state": 0.3, "sum": 100.3},
+                _utc(2026, 12, 1): {"state": 0.25, "sum": 100.55},
+            }
+        }
+    )
+    api_rows = [
+        {"startDate": "2026-11-28T00:00:00.000Z", "usage": 1.0},
+        {"startDate": "2026-11-29T00:00:00.000Z", "usage": 1.0},
+        {"startDate": "2026-11-30T00:00:00.000Z", "usage": 1.0},
+        {"startDate": "2026-12-01T00:00:00.000Z", "usage": 1.0},
+    ]
+    prices = {
+        "2026-11-28T00:00:00.000Z": 10.0,
+        "2026-11-29T00:00:00.000Z": 20.0,
+        "2026-12-01T00:00:00.000Z": 25.0,
+    }
+
+    await recorder.insert(coordinator, api_rows, prices, skip_missing_tariff_before=month_start)
+
+    assert [row["sum"] for _, row in sorted(recorder.rows[_COST_ID].items())] == pytest.approx(
+        [100.0, 100.2, 100.5, 100.75]
+    )
+
+
+@pytest.mark.asyncio
+async def test_statistics_repair_restart_on_zero_usage_hour(auth_mock):
+    """A restart on an hour without usage, such as night-time export, is repaired."""
+    recorder = _FakeRecorder(
+        {
+            _USAGE_ID: {
+                _utc(2026, 11, 29, 23): {"state": 1.0, "sum": 6.0},
+                _utc(2026, 12, 1): {"state": 0.0, "sum": 0.0},
+                _utc(2026, 12, 1, 1): {"state": 1.0, "sum": 1.0},
+            }
+        }
+    )
+    api_rows = _hours(_utc(2026, 12, 1), 1, usage=0.0) + _hours(_utc(2026, 12, 1, 1), 1)
+
+    writes = await recorder.insert(_statistics_coordinator(auth_mock), api_rows)
+
+    assert [row.sum for row in writes[_USAGE_ID]] == [6.0, 7.0]
+
+
 def test_statistics_query_starts_seven_local_days_before_month():
     """The hourly query reaches into the prior month, except across a year."""
     amsterdam = ZoneInfo("Europe/Amsterdam")
@@ -4101,7 +4153,7 @@ def test_split_rows_at_keeps_unparseable_rows_in_current_month():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("december_fails", [False, True])
+@pytest.mark.parametrize("december_fails", [None, RuntimeError, coord_mod.KrakenTokenExpired])
 async def test_prior_year_tail_is_isolated_from_sensor_queries(auth_mock, december_fails):
     """A failing December query only costs statistics rows, never the update."""
     coordinator = _statistics_coordinator(auth_mock)
@@ -4113,7 +4165,7 @@ async def test_prior_year_tail_is_isolated_from_sensor_queries(auth_mock, decemb
     async def fetch(url, token):
         urls.append(url)
         if december_fails:
-            raise RuntimeError("HTTP 400")
+            raise december_fails("rejected")
         return {"data": [december_row, january_row]}
 
     now = datetime.datetime(2027, 1, 2, 10, tzinfo=ZoneInfo("Europe/Amsterdam"))

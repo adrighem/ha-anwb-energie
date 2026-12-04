@@ -172,7 +172,7 @@ also after a gap. Versions up to 1.5.1 skipped the last day of each month and
 restarted `sum` at 0 on the 1st, which shows as a large negative value on that
 day. After an update, the integration adds the missing day and corrects the
 later `sum` values, provided the update happens in the month right after the
-gap. Cost statistics for an added day need its tariff, and follow once ANWB
+gap, or in the first seven days of January for 31 December. Cost statistics for an added day need its tariff, and follow once ANWB
 returns it. Older gaps are not rebuilt; a remaining negative value can be
 corrected with **Developer tools** > **Statistics** > **Adjust sum**.
 

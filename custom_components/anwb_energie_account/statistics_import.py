@@ -212,6 +212,22 @@ async def async_insert_statistics(
         if not parsed_data:
             continue
 
+        from_time = parsed_data[0][0]
+        start = from_time - SUM_LOOKBACK
+        stat = await helper_get_instance(hass).async_add_executor_job(
+            helper_stats_period,
+            hass,
+            start,
+            None,
+            {statistic_id},
+            "hour",
+            None,
+            {"state", "sum"},
+        )
+
+        existing_stats = _stored_rows(stat, statistic_id)
+        existing_by_start = dict(existing_stats)
+
         desired_values: list[tuple[datetime, float]] = []
         for start_time, data in parsed_data:
             usage = data.get("usage", 0.0)
@@ -228,6 +244,13 @@ async def async_insert_statistics(
                         and skip_missing_tariff_before is not None
                         and start_time < skip_missing_tariff_before
                     ):
+                        # Keep a stored hour in the running sum; a rewrite that
+                        # passes over it must not shift the rows after it.
+                        stored_state = _numeric_tariff_value(
+                            existing_by_start.get(start_time, {}).get("state")
+                        )
+                        if stored_state is not None:
+                            desired_values.append((start_time, stored_state))
                         continue
                     if usage != 0:
                         if sensor_type == "export_cost" and start_time >= NET_METERING_END_DATE:
@@ -248,21 +271,6 @@ async def async_insert_statistics(
         if not desired_values:
             continue
 
-        from_time = parsed_data[0][0]
-        start = from_time - SUM_LOOKBACK
-        stat = await helper_get_instance(hass).async_add_executor_job(
-            helper_stats_period,
-            hass,
-            start,
-            None,
-            {statistic_id},
-            "hour",
-            None,
-            {"state", "sum"},
-        )
-
-        existing_stats = _stored_rows(stat, statistic_id)
-        existing_by_start = dict(existing_stats)
         restarted = _restarted_starts(existing_stats)
         write_from = None
         for index, (start_time, value) in enumerate(desired_values):

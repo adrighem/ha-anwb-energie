@@ -1634,9 +1634,9 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
             return_exceptions=True,
         )
         for kind, result in zip(kinds, results, strict=True):
-            if isinstance(result, KrakenTokenExpired):
-                raise result
             if isinstance(result, Exception):
+                # Also for a rejected token: the regular queries already
+                # proved the token, and this request must never fail the update.
                 _LOGGER.warning("Failed to fetch December %s statistics rows: %s", kind, result)
                 continue
             tail[kind] = _split_rows_at(result.get("data", []) or [], month_start)[0]
@@ -1698,6 +1698,9 @@ __all__ = [
     "_USAGE_RECONCILIATION_ABS_TOLERANCE",
     "_USAGE_RECONCILIATION_REL_TOLERANCE",
     "_account_cache_query_boundaries",
+    "_prior_year_tail_boundaries",
+    "_split_rows_at",
+    "_statistics_query_start",
     "_as_local",
     "_as_utc",
     "_build_daily_export_price_map",
