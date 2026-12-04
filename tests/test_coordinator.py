@@ -3798,3 +3798,148 @@ async def test_kraken_token_exchange_auth_failed_propagates_config_entry_auth_fa
         fetch.side_effect = _april_account_cache
         with pytest.raises(coord_mod.ConfigEntryAuthFailed, match="Failed to get kraken token"):
             await coordinator._async_update_data()
+
+
+class _StatisticData:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+async def _run_usage_statistics(coordinator, existing_rows, import_rows):
+    """Insert import usage rows against pre-existing recorder rows."""
+    statistic_id = "anwb_energie_account:import_usage_12345"
+    recorder = MagicMock()
+    recorder.async_add_executor_job = AsyncMock(
+        return_value={statistic_id: existing_rows} if existing_rows else {}
+    )
+    recorded = []
+
+    def add_statistics(hass, metadata, statistics):
+        recorded.extend(statistics)
+
+    with (
+        patch.object(coord_mod, "get_instance", return_value=recorder),
+        patch.object(coord_mod, "StatisticData", _StatisticData),
+        patch.object(coord_mod, "StatisticMetaData", _StatisticData),
+        patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+        patch.object(
+            coord_mod, "async_add_external_statistics", side_effect=add_statistics
+        ),
+    ):
+        await coordinator._insert_statistics(
+            import_rows, [], {}, [], {}, export_price_map={}
+        )
+    return recorded
+
+
+def _stat_row(year, month, day, hour, state, total):
+    start = datetime.datetime(year, month, day, hour, tzinfo=datetime.timezone.utc)
+    return {"start": start.timestamp(), "state": state, "sum": total}
+
+
+@pytest.mark.asyncio
+async def test_statistics_sum_continues_across_missing_day(auth_mock):
+    """The sum continues from the last stored row, not from 0, after a gap."""
+    coordinator = ANWBConsumptionCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._account_number = "12345"
+    coordinator.hass = MagicMock()
+
+    recorded = await _run_usage_statistics(
+        coordinator,
+        [_stat_row(2026, 10, 30, 23, 1.0, 6.0)],
+        [
+            {"startDate": "2026-11-01T00:00:00.000Z", "usage": 1.0},
+            {"startDate": "2026-11-01T01:00:00.000Z", "usage": 1.0},
+        ],
+    )
+
+    assert [row.sum for row in recorded] == [7.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_statistics_repairs_restarted_sum(auth_mock):
+    """Rows whose sum restarted at 0 are rewritten even if their state is right."""
+    coordinator = ANWBConsumptionCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._account_number = "12345"
+    coordinator.hass = MagicMock()
+
+    recorded = await _run_usage_statistics(
+        coordinator,
+        [
+            _stat_row(2026, 10, 30, 23, 1.0, 6.0),
+            _stat_row(2026, 11, 1, 0, 1.0, 1.0),
+            _stat_row(2026, 11, 1, 1, 1.0, 2.0),
+        ],
+        [
+            {"startDate": "2026-11-01T00:00:00.000Z", "usage": 1.0},
+            {"startDate": "2026-11-01T01:00:00.000Z", "usage": 1.0},
+        ],
+    )
+
+    assert [row.sum for row in recorded] == [7.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_statistics_unchanged_rows_are_not_rewritten(auth_mock):
+    """Consistent existing rows trigger no write."""
+    coordinator = ANWBConsumptionCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._account_number = "12345"
+    coordinator.hass = MagicMock()
+
+    recorded = await _run_usage_statistics(
+        coordinator,
+        [
+            _stat_row(2026, 10, 30, 23, 1.0, 6.0),
+            _stat_row(2026, 11, 1, 0, 1.0, 7.0),
+        ],
+        [{"startDate": "2026-11-01T00:00:00.000Z", "usage": 1.0}],
+    )
+
+    assert recorded == []
+
+
+def test_statistics_catch_up_boundaries_cover_prior_month_tail():
+    """Early in a month the statistics window reaches into the prior month."""
+    early = coord_mod._statistics_catch_up_boundaries(
+        datetime.datetime(2026, 12, 4, 10, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    )
+    late = coord_mod._statistics_catch_up_boundaries(
+        datetime.datetime(2026, 12, 8, 10, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    )
+
+    assert early == ("2026-11-23T23:00:00.000Z", "2026-11-30T22:59:59.999Z")
+    assert late is None
+
+
+@pytest.mark.asyncio
+async def test_statistics_tail_fetches_last_day_of_prior_month(auth_mock):
+    """The tail fetch returns prior-month rows and their tariffs, early in a month."""
+    coordinator = ANWBConsumptionCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._kraken_token = "token"
+    coordinator._account_number = "12345"
+    coordinator.tariff_cache = MagicMock()
+    coordinator.tariff_cache.async_get_hourly_day = AsyncMock(
+        return_value=SimpleNamespace(
+            all_in_prices={"2026-11-30T23:00:00.000Z": 20.0}, market_prices={}
+        )
+    )
+    urls = []
+
+    async def fetch(url, token):
+        urls.append(url)
+        if "electricity/cache" in url:
+            return {"data": [{"startDate": "2026-11-30T23:00:00.000Z", "usage": 1.0}]}
+        return {"data": []}
+
+    now = datetime.datetime(2026, 12, 4, 10, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    with patch.object(coordinator, "_async_fetch_data", side_effect=fetch):
+        tail = await coordinator._async_statistics_tail(now, has_gas=False)
+        later = await coordinator._async_statistics_tail(
+            now.replace(day=10), has_gas=False
+        )
+
+    assert len(urls) == 2
+    assert all("startDate=2026-11-23T23:00:00.000Z" in url for url in urls)
+    assert tail["import"] == [{"startDate": "2026-11-30T23:00:00.000Z", "usage": 1.0}]
+    assert tail["price_map"] == {"2026-11-30T23:00:00.000Z": 20.0}
+    assert later["import"] == [] and len(urls) == 2

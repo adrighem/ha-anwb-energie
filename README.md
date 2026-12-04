@@ -158,6 +158,13 @@ On first installation, hourly statistics are backfilled for the current
 calendar month. Older months are not rebuilt automatically. Daily, monthly, and
 yearly views in Home Assistant are aggregates of those hourly statistics.
 
+ANWB publishes a day's usage the day after, so the last day of a month arrives
+after the new month has started. During the first seven days of each month the
+integration therefore also re-reads the last seven days of the previous month,
+adds any missing hours, and rewrites the cumulative `sum` of later rows when it
+does not match, so the 1st of a month no longer shows a negative change.
+Missing days older than that, from before this behavior, are not rebuilt.
+
 If the statistics are not visible immediately, allow the initial ANWB refresh
 and one Recorder statistics cycle to complete. Also confirm that Recorder is
 not configured to exclude the integration's sensors.

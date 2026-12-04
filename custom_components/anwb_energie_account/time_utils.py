@@ -123,6 +123,27 @@ def _account_cache_query_boundaries(now: datetime) -> tuple[str, str, str]:
     )
 
 
+STATISTICS_CATCH_UP_DAYS = 7
+
+
+def _statistics_catch_up_boundaries(now: datetime) -> tuple[str, str] | None:
+    """Return UTC start/end of the prior-month tail, early in a new month.
+
+    ANWB delivers a day's usage the day after, so the last day of a month only
+    arrives once the current-month window has moved on. During the first days of
+    a month the statistics import therefore also needs the tail of the prior
+    month. Returns None outside that period.
+    """
+    if now.day > STATISTICS_CATCH_UP_DAYS:
+        return None
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    tail_start = month_start - timedelta(days=STATISTICS_CATCH_UP_DAYS)
+    return (
+        _format_account_cache_datetime(tail_start),
+        _format_account_cache_datetime(_as_utc(month_start) - timedelta(milliseconds=1)),
+    )
+
+
 def _provider_tariff_dates_for_local_day(local_day: date) -> tuple[date, ...]:
     """Return UTC calendar dates containing a Home Assistant local day."""
     local_tz = _configured_time_zone()

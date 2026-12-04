@@ -31,12 +31,47 @@ from .time_utils import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# How far back to look for the last stored row preceding an import window. A
+# longer lookback keeps `sum` continuous across a gap such as a missing day or
+# an outage, instead of restarting at 0.
+SUM_LOOKBACK = timedelta(days=7)
+
 
 def _recorder_helper(name: str, fallback: Any) -> Any:
     coord_mod = sys.modules.get("custom_components.anwb_energie_account.coordinator")
     if coord_mod and hasattr(coord_mod, name):
         return getattr(coord_mod, name)
     return fallback
+
+
+def _sum_before(
+    existing_stats: list[tuple[datetime, dict[str, Any]]],
+    existing_by_start: dict[datetime, dict[str, Any]],
+    first_time: datetime,
+) -> float:
+    """Return the cumulative sum to continue from for rows starting at first_time."""
+    preceding = [row for stat_start, row in existing_stats if stat_start < first_time]
+    if preceding:
+        return _numeric_tariff_value(preceding[-1].get("sum")) or 0.0
+    first_existing = existing_by_start.get(first_time)
+    if first_existing is None:
+        return 0.0
+    existing_sum = _numeric_tariff_value(first_existing.get("sum"))
+    existing_state = _numeric_tariff_value(first_existing.get("state"))
+    if existing_sum is None or existing_state is None:
+        return 0.0
+    return existing_sum - existing_state
+
+
+def merge_hourly_rows(
+    *row_lists: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge hourly rows by start date; later lists win on duplicates."""
+    merged: dict[Any, dict[str, Any]] = {}
+    for rows in row_lists:
+        for row in rows:
+            merged[row.get("startDate")] = row
+    return list(merged.values())
 
 
 async def async_insert_statistics(
@@ -57,9 +92,7 @@ async def async_insert_statistics(
     helper_add_stats = _recorder_helper(
         "async_add_external_statistics", async_add_external_statistics
     )
-    helper_stats_period = _recorder_helper(
-        "statistics_during_period", statistics_during_period
-    )
+    helper_stats_period = _recorder_helper("statistics_during_period", statistics_during_period)
 
     for sensor_type, is_cost, data_list, p_map in [
         ("import_usage", False, import_data, price_map),
@@ -86,9 +119,7 @@ async def async_insert_statistics(
                 else UnitOfVolume.CUBIC_METERS
             )
         )
-        statistic_id = f"{DOMAIN}:{sensor_type}_{account_number}".lower().replace(
-            "-", "_"
-        )
+        statistic_id = f"{DOMAIN}:{sensor_type}_{account_number}".lower().replace("-", "_")
 
         parsed_data = [
             (start_time, data)
@@ -105,9 +136,7 @@ async def async_insert_statistics(
             if is_cost:
                 timestamp = _normalize_api_datetime_key(data.get("startDate"))
                 price_cents = (
-                    _numeric_tariff_value(p_map.get(timestamp))
-                    if timestamp is not None
-                    else None
+                    _numeric_tariff_value(p_map.get(timestamp)) if timestamp is not None else None
                 )
                 if price_cents is None:
                     if usage != 0:
@@ -130,7 +159,7 @@ async def async_insert_statistics(
             continue
 
         from_time = parsed_data[0][0]
-        start = from_time - timedelta(hours=1)
+        start = from_time - SUM_LOOKBACK
         stat = await helper_get_instance(hass).async_add_executor_job(
             helper_stats_period,
             hass,
@@ -152,6 +181,7 @@ async def async_insert_statistics(
             existing_stats.sort(key=lambda item: item[0])
 
         existing_by_start = dict(existing_stats)
+        running_sum = _sum_before(existing_stats, existing_by_start, desired_values[0][0])
         write_from = None
         for index, (start_time, value) in enumerate(desired_values):
             existing = existing_by_start.get(start_time)
@@ -169,28 +199,22 @@ async def async_insert_statistics(
                 write_from = index
                 break
 
+            running_sum += value
+            existing_sum = _numeric_tariff_value(existing.get("sum"))
+            if existing_sum is not None and not math.isclose(
+                existing_sum,
+                running_sum,
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            ):
+                # Repairs rows written before `sum` was kept continuous.
+                write_from = index
+                break
+
         if write_from is None:
             continue
 
-        first_write_time = desired_values[write_from][0]
-        preceding_stats = [
-            row for stat_start, row in existing_stats if stat_start < first_write_time
-        ]
-        if preceding_stats:
-            running_sum = _numeric_tariff_value(preceding_stats[-1].get("sum")) or 0.0
-        else:
-            first_existing = existing_by_start.get(first_write_time)
-            existing_sum = (
-                _numeric_tariff_value(first_existing.get("sum")) if first_existing else None
-            )
-            existing_state = (
-                _numeric_tariff_value(first_existing.get("state")) if first_existing else None
-            )
-            running_sum = (
-                existing_sum - existing_state
-                if existing_sum is not None and existing_state is not None
-                else 0.0
-            )
+        running_sum = _sum_before(existing_stats, existing_by_start, desired_values[write_from][0])
 
         statistics = []
         for start_time, value in desired_values[write_from:]:
