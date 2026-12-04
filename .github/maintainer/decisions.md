@@ -1,5 +1,37 @@
 # Maintainer Decisions
 
+## 2026-06-09: Energy dashboard setup clarification
+
+Clarified Energy Dashboard setup documentation based on user confusion in Issue #8.
+
+Evidence: ISSUE:8 discussion and documentation updates.
+
+## 2026-06-14: Release PR verification and DNS grace period
+
+Hold PR:10 until the local DNS grace-period test fix is committed to main or
+included before the next release. PR:10 itself is a routine release-please bump,
+but local pytest was failing before the fix.
+
+Evidence: PR:10 assessment and `tests/test_coordinator.py`.
+
+## 2026-06-14: Consumption coordinator DNS cache fallback
+
+Consumption coordinator cache fallback should stay narrow: reuse cached data
+only for DNS-like `UpdateFailed` errors within 24 hours of the last successful
+update; other consumption failures should surface.
+
+Evidence: `custom_components/anwb_energie_account/coordinator.py` and regression
+tests in `tests/test_coordinator.py`.
+
+## 2026-07-08: Expose market electricity price
+
+For ISSUE:11, keep `Electricity current price` as the all-in Energy Dashboard
+price and add `Electricity market price` as a separate canonical sensor. Also
+include `market_price` in all-in price attribute records for charting without
+changing existing `price` semantics.
+
+Evidence: ISSUE:11, commit `af904b3`, and test coverage.
+
 ## 2026-07-29: Account usage and cost sources
 
 Use account-cache `usage` as the quantity source. Do not treat the currently
@@ -8,6 +40,7 @@ Calculate variable costs from public ANWB tariffs.
 
 Evidence: `docs/api-observations.md`, observations from 2026-06-15 and
 2026-06-17.
+
 
 ## 2026-07-29: Tariff cache safety
 

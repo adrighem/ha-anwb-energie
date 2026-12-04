@@ -17,6 +17,18 @@
 - Asked a clear question in ISSUE:17 about the undocumented `hasGap` field.
 - The question prompted a documented interpretation and mobile bundle check.
 
+## @Gerben-Tx
+
+- Reported ISSUE:8 about Energy Dashboard setup confusion, then confirmed the
+  dashboard populated after waiting. Useful signal for documentation around
+  statistics delay and sensor mapping.
+
+## @imc67
+
+- Reported ISSUE:11 with concrete endpoint evidence showing `marktprijs` and
+  `allInPrijs` are returned together. Useful high-signal reporter for tariff
+  behavior validation.
+
 Add notes for external contributors only when they materially participate in an
 issue or pull request.
 
