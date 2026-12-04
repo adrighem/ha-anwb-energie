@@ -16,6 +16,7 @@ from homeassistant.components.recorder.models import (
 )
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
+    get_last_statistics,
     statistics_during_period,
 )
 from homeassistant.const import CURRENCY_EURO, UnitOfEnergy, UnitOfVolume
@@ -35,6 +36,7 @@ _LOGGER = logging.getLogger(__name__)
 # longer lookback keeps `sum` continuous across a gap such as a missing day or
 # an outage, instead of restarting at 0.
 SUM_LOOKBACK = timedelta(days=7)
+_SUM_ABS_TOLERANCE = 1e-6
 
 
 def _recorder_helper(name: str, fallback: Any) -> Any:
@@ -46,32 +48,50 @@ def _recorder_helper(name: str, fallback: Any) -> Any:
 
 def _sum_before(
     existing_stats: list[tuple[datetime, dict[str, Any]]],
-    existing_by_start: dict[datetime, dict[str, Any]],
     first_time: datetime,
+    fallback: float,
 ) -> float:
-    """Return the cumulative sum to continue from for rows starting at first_time."""
+    """Return the cumulative sum to continue from for rows starting at first_time.
+
+    Uses the last stored row before first_time. Without one, an existing row at
+    first_time keeps its own base, so stored sums are never shifted. Otherwise
+    the fallback applies: the last stored sum before the lookback, or 0.
+    """
     preceding = [row for stat_start, row in existing_stats if stat_start < first_time]
     if preceding:
         return _numeric_tariff_value(preceding[-1].get("sum")) or 0.0
-    first_existing = existing_by_start.get(first_time)
-    if first_existing is None:
-        return 0.0
-    existing_sum = _numeric_tariff_value(first_existing.get("sum"))
-    existing_state = _numeric_tariff_value(first_existing.get("state"))
-    if existing_sum is None or existing_state is None:
-        return 0.0
-    return existing_sum - existing_state
+    first_existing = next((row for start, row in existing_stats if start == first_time), None)
+    if first_existing is not None:
+        existing_sum = _numeric_tariff_value(first_existing.get("sum"))
+        existing_state = _numeric_tariff_value(first_existing.get("state"))
+        if existing_sum is not None and existing_state is not None:
+            return existing_sum - existing_state
+    return fallback
 
 
-def merge_hourly_rows(
-    *row_lists: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Merge hourly rows by start date; later lists win on duplicates."""
-    merged: dict[Any, dict[str, Any]] = {}
-    for rows in row_lists:
-        for row in rows:
-            merged[row.get("startDate")] = row
-    return list(merged.values())
+def _restarted_starts(
+    existing_stats: list[tuple[datetime, dict[str, Any]]],
+) -> set[datetime]:
+    """Return starts of stored rows whose sum restarted at 0 despite earlier usage.
+
+    Versions up to 1.5.1 did this on the first hour after a missing day. Only
+    this exact signature is repaired, so sums a user adjusted stay untouched.
+    """
+    restarted: set[datetime] = set()
+    previous_sum: float | None = None
+    for stat_start, row in existing_stats:
+        row_sum = _numeric_tariff_value(row.get("sum"))
+        row_state = _numeric_tariff_value(row.get("state"))
+        if (
+            previous_sum is not None
+            and row_sum is not None
+            and row_state is not None
+            and not math.isclose(previous_sum, 0.0, abs_tol=_SUM_ABS_TOLERANCE)
+            and math.isclose(row_sum, row_state, rel_tol=1e-9, abs_tol=_SUM_ABS_TOLERANCE)
+        ):
+            restarted.add(stat_start)
+        previous_sum = row_sum
+    return restarted
 
 
 async def async_insert_statistics(
@@ -83,8 +103,15 @@ async def async_insert_statistics(
     gas_data: list[dict[str, Any]],
     gas_price_map: dict[str, float],
     export_price_map: dict[str, float],
+    *,
+    skip_missing_tariff_before: datetime | None = None,
 ) -> None:
-    """Insert ANWB statistics."""
+    """Insert ANWB statistics.
+
+    Cost statistics stop at the first hour with usage but no tariff, and
+    continue once the tariff is known. Hours before skip_missing_tariff_before
+    are skipped instead, so an old tariff gap cannot hold back newer hours.
+    """
     helper_get_instance = _recorder_helper("get_instance", get_instance)
     helper_stat_data = _recorder_helper("StatisticData", StatisticData)
     helper_stat_metadata = _recorder_helper("StatisticMetaData", StatisticMetaData)
@@ -92,7 +119,10 @@ async def async_insert_statistics(
     helper_add_stats = _recorder_helper(
         "async_add_external_statistics", async_add_external_statistics
     )
-    helper_stats_period = _recorder_helper("statistics_during_period", statistics_during_period)
+    helper_stats_period = _recorder_helper(
+        "statistics_during_period", statistics_during_period
+    )
+    helper_last_stats = _recorder_helper("get_last_statistics", get_last_statistics)
 
     for sensor_type, is_cost, data_list, p_map in [
         ("import_usage", False, import_data, price_map),
@@ -119,7 +149,9 @@ async def async_insert_statistics(
                 else UnitOfVolume.CUBIC_METERS
             )
         )
-        statistic_id = f"{DOMAIN}:{sensor_type}_{account_number}".lower().replace("-", "_")
+        statistic_id = f"{DOMAIN}:{sensor_type}_{account_number}".lower().replace(
+            "-", "_"
+        )
 
         parsed_data = [
             (start_time, data)
@@ -136,9 +168,17 @@ async def async_insert_statistics(
             if is_cost:
                 timestamp = _normalize_api_datetime_key(data.get("startDate"))
                 price_cents = (
-                    _numeric_tariff_value(p_map.get(timestamp)) if timestamp is not None else None
+                    _numeric_tariff_value(p_map.get(timestamp))
+                    if timestamp is not None
+                    else None
                 )
                 if price_cents is None:
+                    if (
+                        usage != 0
+                        and skip_missing_tariff_before is not None
+                        and start_time < skip_missing_tariff_before
+                    ):
+                        continue
                     if usage != 0:
                         if sensor_type == "export_cost" and start_time >= NET_METERING_END_DATE:
                             _LOGGER.warning(
@@ -181,11 +221,29 @@ async def async_insert_statistics(
             existing_stats.sort(key=lambda item: item[0])
 
         existing_by_start = dict(existing_stats)
-        running_sum = _sum_before(existing_stats, existing_by_start, desired_values[0][0])
+        fallback_sum = 0.0
+        if not existing_stats:
+            # Nothing stored in or shortly before the window: continue from the
+            # last stored row at any distance instead of restarting at 0.
+            last = await helper_get_instance(hass).async_add_executor_job(
+                helper_last_stats,
+                hass,
+                1,
+                statistic_id,
+                True,
+                {"sum"},
+            )
+            last_rows = last.get(statistic_id) if isinstance(last, dict) else None
+            if last_rows:
+                last_start = _stat_start_datetime(last_rows[0].get("start"))
+                if last_start is not None and last_start < from_time:
+                    fallback_sum = _numeric_tariff_value(last_rows[0].get("sum")) or 0.0
+
+        restarted = _restarted_starts(existing_stats)
         write_from = None
         for index, (start_time, value) in enumerate(desired_values):
             existing = existing_by_start.get(start_time)
-            if existing is None:
+            if existing is None or start_time in restarted:
                 write_from = index
                 break
 
@@ -199,22 +257,10 @@ async def async_insert_statistics(
                 write_from = index
                 break
 
-            running_sum += value
-            existing_sum = _numeric_tariff_value(existing.get("sum"))
-            if existing_sum is not None and not math.isclose(
-                existing_sum,
-                running_sum,
-                rel_tol=1e-9,
-                abs_tol=1e-6,
-            ):
-                # Repairs rows written before `sum` was kept continuous.
-                write_from = index
-                break
-
         if write_from is None:
             continue
 
-        running_sum = _sum_before(existing_stats, existing_by_start, desired_values[write_from][0])
+        running_sum = _sum_before(existing_stats, desired_values[write_from][0], fallback_sum)
 
         statistics = []
         for start_time, value in desired_values[write_from:]:

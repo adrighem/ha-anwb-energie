@@ -20,6 +20,7 @@ from homeassistant.components.recorder.models import (
 )
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
+    get_last_statistics,
     statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -79,7 +80,7 @@ from .provider_costs import (
     _ProviderElectricityCosts,
     _split_at_provider_coverage,
 )
-from .statistics_import import async_insert_statistics, merge_hourly_rows
+from .statistics_import import async_insert_statistics
 from .tariff_cache import (
     Commodity,
     DailyTariffData,
@@ -111,8 +112,9 @@ from .time_utils import (
     _normalize_api_datetime_key,
     _parse_api_datetime,
     _provider_tariff_dates_for_local_day,
+    _split_rows_at,
     _stat_start_datetime,
-    _statistics_catch_up_boundaries,
+    _statistics_query_start,
     _used_local_dates,
 )
 
@@ -839,18 +841,20 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
         same_month_as_previous = previous_data.get("monthly_period_start") == monthly_period_start
         same_year_as_previous = previous_data.get("yearly_period_start") == yearly_period_start
         start, end, c_start = _account_cache_query_boundaries(now)
+        hourly_start = _statistics_query_start(now)
+        month_start_utc = _parse_api_datetime(start)
         last_day = calendar.monthrange(now.year, now.month)[1]
 
         url_import = (
             "https://api.anwb.nl/energy/energy-services/v1/accounts/"
             f"{self._account_number}/electricity/cache"
-            f"?startDate={start}&endDate={end}"
+            f"?startDate={hourly_start}&endDate={end}"
             f"&contractStartDate={c_start}&interval=HOUR"
         )
         url_export = (
             "https://api.anwb.nl/energy/energy-services/v1/accounts/"
             f"{self._account_number}/production/cache"
-            f"?startDate={start}&endDate={end}"
+            f"?startDate={hourly_start}&endDate={end}"
             f"&contractStartDate={c_start}&interval=HOUR"
         )
         url_import_year = (
@@ -880,7 +884,7 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
         url_import_gas = (
             "https://api.anwb.nl/energy/energy-services/v1/accounts/"
             f"{self._account_number}/gas/cache"
-            f"?startDate={start}&endDate={end}"
+            f"?startDate={hourly_start}&endDate={end}"
             f"&contractStartDate={c_start}&interval=HOUR"
         )
         url_import_gas_year = (
@@ -978,7 +982,10 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
             else:
                 res_import_gas_year = result
 
-        inferred_has_gas = bool(res_import_gas.get("data") or res_import_gas_year.get("data"))
+        inferred_has_gas = bool(
+            _split_rows_at(res_import_gas.get("data") or [], month_start_utc)[1]
+            or res_import_gas_year.get("data")
+        )
 
         previous_has_gas = bool(isinstance(self.data, dict) and self.data.get("has_gas") is True)
         gas_caches_are_definitively_empty = (
@@ -1007,8 +1014,11 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
                     result,
                 )
 
-        import_data = res_import.get("data", []) or []
-        export_data = res_export.get("data", []) or []
+        # The hourly queries start before the month so statistics can pick up
+        # the late-arriving last day of the prior month. Sensors only ever see
+        # the current-month rows.
+        import_tail, import_data = _split_rows_at(res_import.get("data", []) or [], month_start_utc)
+        export_tail, export_data = _split_rows_at(res_export.get("data", []) or [], month_start_utc)
         import_year_data = (
             res_import_year.get("data", []) or [] if import_year_fetch_succeeded else []
         )
@@ -1021,7 +1031,10 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
         export_daily_data = (
             res_export_daily.get("data", []) or [] if export_daily_fetch_succeeded else []
         )
-        gas_data = res_import_gas.get("data", []) or [] if gas_hourly_fetch_succeeded else []
+        gas_tail, gas_data = _split_rows_at(
+            res_import_gas.get("data", []) or [] if gas_hourly_fetch_succeeded else [],
+            month_start_utc,
+        )
         gas_year_data = (
             res_import_gas_year.get("data", []) or [] if gas_yearly_fetch_succeeded else []
         )
@@ -1493,14 +1506,17 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
                 else None
             )
 
-        tail = await self._async_statistics_tail(now, has_gas)
+        tail_price_map, tail_export_price_map, tail_gas_price_map = (
+            await self._async_statistics_tail_prices(import_tail, export_tail, gas_tail)
+        )
         await self._insert_statistics(
-            merge_hourly_rows(tail["import"], import_data),
-            merge_hourly_rows(tail["export"], export_data),
-            {**tail["price_map"], **price_map},
-            merge_hourly_rows(tail["gas"], gas_data),
-            {**tail["gas_price_map"], **gas_price_map},
-            export_price_map={**tail["export_price_map"], **export_price_map},
+            import_tail + import_data,
+            export_tail + export_data,
+            {**tail_price_map, **price_map},
+            gas_tail + gas_data,
+            {**tail_gas_price_map, **gas_price_map},
+            export_price_map={**tail_export_price_map, **export_price_map},
+            skip_missing_tariff_before=month_start_utc,
         )
 
         return {
@@ -1582,83 +1598,57 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
             "account_address": getattr(self, "_account_address", None),
         }
 
-    async def _async_statistics_tail(
+    async def _async_statistics_tail_prices(
         self,
-        now: datetime,
-        has_gas: bool,
-    ) -> dict[str, Any]:
-        """Fetch the prior-month tail so statistics cover the last day of a month.
+        import_tail: list[dict[str, Any]],
+        export_tail: list[dict[str, Any]],
+        gas_tail: list[dict[str, Any]],
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+        """Return all-in, export and gas prices for prior-month statistics rows.
 
-        Only used for statistics, never for month-to-date sensors. Failures are
-        logged and degrade to an empty tail, so the regular import still runs.
+        These prices only value statistics. A failed day is logged and left out:
+        the cost statistics then skip its hours and backfill them later.
         """
-        tail: dict[str, Any] = {
-            "import": [],
-            "export": [],
-            "gas": [],
-            "price_map": {},
-            "export_price_map": {},
-            "gas_price_map": {},
-        }
-        boundaries = _statistics_catch_up_boundaries(now)
-        if boundaries is None:
-            return tail
-        start, end = boundaries
-        c_start = _account_cache_query_boundaries(now)[2]
-        base = f"https://api.anwb.nl/energy/energy-services/v1/accounts/{self._account_number}"
-        kinds = ["electricity", "production", *(["gas"] if has_gas else [])]
-        results = await asyncio.gather(
-            *(
-                self._async_fetch_data(
-                    f"{base}/{kind}/cache?startDate={start}&endDate={end}"
-                    f"&contractStartDate={c_start}&interval=HOUR",
-                    self._kraken_token,
-                )
-                for kind in kinds
-            ),
-            return_exceptions=True,
-        )
-        for key, result in zip(("import", "export", "gas"), results, strict=False):
-            if isinstance(result, KrakenTokenExpired):
-                raise result
-            if isinstance(result, Exception):
-                _LOGGER.warning("Failed to fetch prior-month %s statistics tail: %s", key, result)
-                continue
-            tail[key] = result.get("data", []) or []
 
-        electricity_days = _used_local_dates(tail["import"]) | _used_local_dates(tail["export"])
-        market_prices: dict[str, float] = {}
-        for local_day in sorted(electricity_days):
+        async def day_prices(commodity: Commodity, local_day: date) -> HourlyTariffData | None:
             try:
-                day = await self.tariff_cache.async_get_hourly_day(
-                    "electricity",
+                return await self.tariff_cache.async_get_hourly_day(
+                    commodity,
                     local_day,
-                    lambda local_day=local_day: self._async_fetch_hourly_tariffs(
-                        "electricity", local_day
-                    ),
+                    lambda: self._async_fetch_hourly_tariffs(commodity, local_day),
                 )
             except KrakenTokenExpired:
                 raise
             except Exception as err:
-                _LOGGER.warning("Failed to fetch prior-month electricity tariffs: %s", err)
-                day = await self.tariff_cache.async_get_cached_hourly_day("electricity", local_day)
-            tail["price_map"].update(day.all_in_prices)
-            market_prices.update(day.market_prices)
-        tail["export_price_map"] = _build_export_price_map(tail["price_map"], market_prices)
-        for local_day in sorted(_used_local_dates(tail["gas"])):
-            try:
-                day = await self.tariff_cache.async_get_hourly_day(
-                    "gas",
+                _LOGGER.warning(
+                    "Failed to fetch %s tariffs for prior-month statistics on %s: %s",
+                    commodity,
                     local_day,
-                    lambda local_day=local_day: self._async_fetch_hourly_tariffs("gas", local_day),
+                    err,
                 )
-            except KrakenTokenExpired:
-                raise
-            except Exception as err:
-                _LOGGER.warning("Failed to fetch prior-month gas tariffs: %s", err)
-                continue
-            tail["gas_price_map"].update(day.all_in_prices)
-        return tail
+                return None
+
+        electricity_days = sorted(_used_local_dates(import_tail) | _used_local_dates(export_tail))
+        gas_days = sorted(_used_local_dates(gas_tail))
+        results = await asyncio.gather(
+            *(day_prices("electricity", day) for day in electricity_days),
+            *(day_prices("gas", day) for day in gas_days),
+        )
+        price_map: dict[str, float] = {}
+        market_price_map: dict[str, float] = {}
+        gas_price_map: dict[str, float] = {}
+        for result in results[: len(electricity_days)]:
+            if result is not None:
+                price_map.update(result.all_in_prices)
+                market_price_map.update(result.market_prices)
+        for result in results[len(electricity_days) :]:
+            if result is not None:
+                gas_price_map.update(result.all_in_prices)
+        return (
+            price_map,
+            _build_export_price_map(price_map, market_price_map),
+            gas_price_map,
+        )
 
     async def _insert_statistics(
         self,
@@ -1668,6 +1658,7 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
         gas_data: list,
         gas_price_map: dict,
         export_price_map: dict[str, float],
+        skip_missing_tariff_before: datetime | None = None,
     ) -> None:
         """Insert ANWB statistics."""
         await async_insert_statistics(
@@ -1679,6 +1670,7 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
             gas_data,
             gas_price_map,
             export_price_map,
+            skip_missing_tariff_before=skip_missing_tariff_before,
         )
 
 
@@ -1709,6 +1701,7 @@ __all__ = [
     "_ProviderElectricityCosts",
     "async_add_external_statistics",
     "get_instance",
+    "get_last_statistics",
     "statistics_during_period",
     "_USAGE_RECONCILIATION_ABS_TOLERANCE",
     "_USAGE_RECONCILIATION_REL_TOLERANCE",

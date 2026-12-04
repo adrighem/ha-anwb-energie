@@ -123,25 +123,36 @@ def _account_cache_query_boundaries(now: datetime) -> tuple[str, str, str]:
     )
 
 
-STATISTICS_CATCH_UP_DAYS = 7
+STATISTICS_TAIL_DAYS = 7
 
 
-def _statistics_catch_up_boundaries(now: datetime) -> tuple[str, str] | None:
-    """Return UTC start/end of the prior-month tail, early in a new month.
+def _statistics_query_start(now: datetime) -> str:
+    """Return the UTC start of the hourly account-cache query.
 
     ANWB delivers a day's usage the day after, so the last day of a month only
-    arrives once the current-month window has moved on. During the first days of
-    a month the statistics import therefore also needs the tail of the prior
-    month. Returns None outside that period.
+    arrives once the month has ended. The hourly query therefore starts a few
+    days before the current month. Rows before the month start feed the
+    statistics import only, never the month-to-date sensors.
     """
-    if now.day > STATISTICS_CATCH_UP_DAYS:
-        return None
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    tail_start = month_start - timedelta(days=STATISTICS_CATCH_UP_DAYS)
-    return (
-        _format_account_cache_datetime(tail_start),
-        _format_account_cache_datetime(_as_utc(month_start) - timedelta(milliseconds=1)),
-    )
+    return _format_account_cache_datetime(month_start - timedelta(days=STATISTICS_TAIL_DAYS))
+
+
+def _split_rows_at(
+    rows: list[dict[str, Any]],
+    boundary: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split API rows into those starting before the boundary and the rest.
+
+    Rows without a parseable start date stay in the second list, so they are
+    treated exactly as before the query was widened.
+    """
+    before: list[dict[str, Any]] = []
+    rest: list[dict[str, Any]] = []
+    for row in rows:
+        start = _parse_api_datetime(row.get("startDate"))
+        (before if start is not None and start < boundary else rest).append(row)
+    return before, rest
 
 
 def _provider_tariff_dates_for_local_day(local_day: date) -> tuple[date, ...]:

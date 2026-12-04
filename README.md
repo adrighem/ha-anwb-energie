@@ -159,11 +159,17 @@ calendar month. Older months are not rebuilt automatically. Daily, monthly, and
 yearly views in Home Assistant are aggregates of those hourly statistics.
 
 ANWB publishes a day's usage the day after, so the last day of a month arrives
-after the new month has started. During the first seven days of each month the
-integration therefore also re-reads the last seven days of the previous month,
-adds any missing hours, and rewrites the cumulative `sum` of later rows when it
-does not match, so the 1st of a month no longer shows a negative change.
-Missing days older than that, from before this behavior, are not rebuilt.
+after the new month has started. The hourly usage query therefore also covers
+the last seven days of the previous month. Those hours are added to the
+statistics only; month-to-date sensors still count the current month.
+
+The cumulative `sum` of each statistic continues from the last stored hour,
+also after a gap. Versions up to 1.5.1 skipped the last day of each month and
+restarted `sum` at 0 on the 1st, which shows as a large negative value on that
+day. After an update, the integration adds the missing day and corrects the
+later `sum` values when the gap is at most seven days before the current
+month. Older gaps are not rebuilt; a remaining negative value can be corrected
+with **Developer tools** > **Statistics** > **Adjust sum**.
 
 If the statistics are not visible immediately, allow the initial ANWB refresh
 and one Recorder statistics cycle to complete. Also confirm that Recorder is
