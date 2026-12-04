@@ -17,10 +17,14 @@ Verified on 2026-12-04:
 - Home Assistant 2026.3.1 source: `get_last_statistics` and
   `statistics_during_period` signatures and the half-open period.
 
+Verified on the maintainer install after updating to v1.5.2 (2026-12-04 17:07):
+- All 24 hours of 30 November imported for import and export usage and cost.
+- 1 December continues from 30 November (`import_usage` 349.596 -> 350.032),
+  no negative daily change from 29 November through 3 December.
+
 Not verified:
 - A query that starts before 1 January (the maintainer account has no 2025
   data). Check the December rows in early January 2027.
-- The repair on a real install. Check the maintainer install after updating.
 
 Known limits, accepted:
 - 31 October and the 1 November dip on the reporter's install are not
