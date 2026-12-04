@@ -43,3 +43,6 @@ issue or pull request.
 - Offered probe reports; good source for account-cache and Kraken data.
 - @Remc0000: PR:31 credited manually in the v1.5.0 changelog, because
   `include-commit-authors` does not add credits in this setup.
+- Reported ISSUE:43 (missing last day of month, sum restart) with a correct
+  root-cause analysis from reading the code. Asked on 2026-12-04 to confirm the
+  v1.5.2 repair and to check the December rows in January.

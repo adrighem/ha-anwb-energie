@@ -324,3 +324,21 @@ Interpretation:
 - Zero cost fields across yesterday, last week, previous month, and closed
   monthly rows with `hasGap: true` was observed in 2026-06. The 2026-10 update
   (issue #30) confirmed the gap-gated reading: populated when `hasGap` is false.
+
+## 2026-12-04 Account Cache Hourly Ranges And Delivery Lag
+
+Probe on one account for issue #43, counting rows per local day only.
+
+- An `interval=HOUR` query for `electricity/cache` and `production/cache` from
+  24 November to 31 December returned 24 rows for every day from 24 November
+  through 3 December. A range that crosses a month boundary works.
+- At 16:10 on 4 December the last day returned was 3 December. Usage arrives
+  one day late.
+- `contractStartDate` set to 1 January or to 24 November returned the same
+  rows.
+- Hourly tariffs for 23 to 25 November returned 71 of 72 hours with an all-in
+  price, for electricity and gas. The missing hour is the known null on the
+  last hour of a requested window.
+- Not verified: an hourly range that starts before 1 January. The account has
+  no data before 2026, so empty answers for December 2025 prove nothing.
+- Not verified: `gas/cache`, because the account has no gas.

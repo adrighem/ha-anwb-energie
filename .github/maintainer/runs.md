@@ -11,4 +11,4 @@
 | 2026-07-29T11:52:39+02:00 | 2026-07-29T11-52-39+02-00 | Maintain | `53518afea30c75996c865535d44c0ca2cba796ee` | ISSUE:17 response, closure, and APK evidence | None | Reply posted after approval; issue closed as completed; mobile bundle added no semantic definition |
 | 2026-10-23T00:00:00+02:00 | 2026-10-23 | Maintain + Ship | `4e1cdee` | PR:31 merge, PR:32 review, ISSUE:29/30 analysis | None | CI approved via API; ISSUE:29 deep research on Kraken netting |
 | 2026-10-23T19:30:00+02:00 | 2026-10-23b | Ship | `5288c3e` | #30 fix, probe PR:34, PR:38, release v1.5.0 | None | Live probe on maintainer account; three-agent review on PR:38; follow-ups #35 #36 #37 |
-
+| 2026-12-04T17:30:00+01:00 | 2026-12-04 | Maintain + Ship | `1b0a2a8` | ISSUE:43 fix PR:45, release v1.5.2, ISSUE:44 opened | None | Live probe on maintainer account; reviews by Opus and Gemini; reply posted on ISSUE:43 after approval |

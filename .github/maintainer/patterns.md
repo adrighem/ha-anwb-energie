@@ -22,4 +22,12 @@
   collection-order pollution.
 - Run tests with `.venv/bin/python` for this repo. System Python may collect
   tests without project dependencies such as `aiohttp`.
-
+- Month and year boundaries are a recurring bug source, because ANWB delivers a
+  day's usage the day after. Test any query-window change on the 1st of a
+  month and on 1 January.
+- Statistics tests should run against a stateful fake recorder and import
+  twice. Single-call mocks hid a sum shift and a rewrite loop (PR:45).
+- A second, independent review found real defects after the first review's
+  fixes (PR:45). For changes to stored statistics, review again after fixing.
+- Never let an optional or unverified API request share a failure path with
+  the queries the sensors depend on, including token-expiry handling.

@@ -1,14 +1,14 @@
 {
   "schema": "maintainer-bootstrap/v1",
   "repository": "adrighem/ha-anwb-energie",
-  "captured_at": "2026-07-29T11:52:39+02:00",
-  "head": "53518afea30c75996c865535d44c0ca2cba796ee",
+  "captured_at": "2026-12-04T17:30:00+01:00",
+  "head": "1b0a2a8",
   "github": {
-    "latest_release": "v1.3.2",
-    "open_issues": [],
-    "open_pull_requests": [
-      18
+    "latest_release": "v1.5.2",
+    "open_issues": [
+      44
     ],
+    "open_pull_requests": [],
     "open_dependabot_alerts": 0,
     "open_code_scanning_alerts": 0,
     "open_secret_scanning_alerts": 0,
@@ -16,8 +16,8 @@
     "latest_main_checks": "green"
   },
   "local_validation": {
-    "captured_at": "2026-07-29T10:18:22+02:00",
-    "pytest": "168 passed",
+    "captured_at": "2026-12-04T17:30:00+01:00",
+    "pytest": "329 passed",
     "ruff": "passed",
     "compileall": "passed",
     "json": "passed",

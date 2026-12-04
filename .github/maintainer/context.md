@@ -8,7 +8,7 @@ account electricity usage and public tariffs for display in the Home Assistant
 Energy dashboard and long-term statistics. It targets users in the Netherlands
 and currently requires Home Assistant 2026.3.0 or newer.
 
-Current release: `v1.5.1`
+Current release: `v1.5.2`
 
 ## Priorities
 
@@ -45,4 +45,3 @@ credentials cannot enter test logs or artifacts.
 Public replies should be helpful, clear, friendly, short, and limited to the
 user's topic. Separate verified behavior from inference when discussing the
 undocumented ANWB API.
-

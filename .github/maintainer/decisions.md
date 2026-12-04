@@ -146,3 +146,22 @@ month's import every month. Do not guard export credit on netted kWh vs
 min(import, export). If Kraken rejects the `label` field, fall back to the
 legacy query and mark the market split unknown instead of dropping provider
 costs. Released in v1.5.0 (PR:38).
+
+## 2026-12-04: Month-boundary statistics (ISSUE:43)
+
+The hourly account-cache queries start 7 days before the month. Rows before
+the month start feed the statistics import only; sensors never see them. In
+January the sensor queries stay at the month start and the last days of
+December come from a separate request during 1 to 7 January whose failures are
+always ignored, because a query that starts before 1 January is unverified.
+
+The cumulative `sum` continues from the last stored row (7 days, then 62 days,
+then the newest row). Only a `sum` that restarted at 0 after earlier usage
+triggers a repair; a sum that merely differs is treated as user-managed.
+Gaps older than the window are not rebuilt; users are pointed to Adjust sum.
+
+Rejected: a calendar-gated extra fetch on every refresh in the first week of a
+month (more requests, lost day when Home Assistant is down), and a generic
+"rewrite on any sum mismatch" repair (would undo user adjustments).
+
+Evidence: PR:45, released in v1.5.2. Follow-up ISSUE:44 (split coordinator.py).
