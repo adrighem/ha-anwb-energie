@@ -155,21 +155,26 @@ IDs start with `anwb_energie_account:` and can be found under
 **Developer tools** > **Statistics**.
 
 On first installation, hourly statistics are backfilled for the current
-calendar month. Older months are not rebuilt automatically. Daily, monthly, and
+calendar month and the last seven days of the previous month. Older periods
+are not rebuilt automatically. Daily, monthly, and
 yearly views in Home Assistant are aggregates of those hourly statistics.
 
 ANWB publishes a day's usage the day after, so the last day of a month arrives
 after the new month has started. The hourly usage query therefore also covers
 the last seven days of the previous month. Those hours are added to the
-statistics only; month-to-date sensors still count the current month.
+statistics only; month-to-date sensors still count the current month. For
+December this is a separate request during the first seven days of January,
+because it is not yet confirmed that ANWB answers a query across 1 January.
+If that request fails, only those December hours are missing.
 
 The cumulative `sum` of each statistic continues from the last stored hour,
 also after a gap. Versions up to 1.5.1 skipped the last day of each month and
 restarted `sum` at 0 on the 1st, which shows as a large negative value on that
 day. After an update, the integration adds the missing day and corrects the
-later `sum` values when the gap is at most seven days before the current
-month. Older gaps are not rebuilt; a remaining negative value can be corrected
-with **Developer tools** > **Statistics** > **Adjust sum**.
+later `sum` values, provided the update happens in the month right after the
+gap. Cost statistics for an added day need its tariff, and follow once ANWB
+returns it. Older gaps are not rebuilt; a remaining negative value can be
+corrected with **Developer tools** > **Statistics** > **Adjust sum**.
 
 If the statistics are not visible immediately, allow the initial ANWB refresh
 and one Recorder statistics cycle to complete. Also confirm that Recorder is

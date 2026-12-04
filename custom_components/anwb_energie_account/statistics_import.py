@@ -32,10 +32,12 @@ from .time_utils import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# How far back to look for the last stored row preceding an import window. A
-# longer lookback keeps `sum` continuous across a gap such as a missing day or
-# an outage, instead of restarting at 0.
+# Stored rows are read from this long before the import window, so the last
+# row before a missing day is found and a restarted `sum` can be recognised.
 SUM_LOOKBACK = timedelta(days=7)
+# How far back to search for the last stored row when the first hour to write
+# has no stored row near it, for example after a long outage.
+SUM_DEEP_LOOKBACK = timedelta(days=62)
 _SUM_ABS_TOLERANCE = 1e-6
 
 
@@ -46,16 +48,29 @@ def _recorder_helper(name: str, fallback: Any) -> Any:
     return fallback
 
 
-def _sum_before(
+def _stored_rows(stat: Any, statistic_id: str) -> list[tuple[datetime, dict[str, Any]]]:
+    """Return the recorder rows of one statistic, oldest first."""
+    rows = stat.get(statistic_id) if isinstance(stat, dict) else None
+    stored = [
+        (stat_start, row)
+        for row in rows or []
+        if (stat_start := _stat_start_datetime(row.get("start"))) is not None
+    ]
+    stored.sort(key=lambda item: item[0])
+    return stored
+
+
+async def _async_sum_before(
+    hass: HomeAssistant,
+    statistic_id: str,
     existing_stats: list[tuple[datetime, dict[str, Any]]],
     first_time: datetime,
-    fallback: float,
 ) -> float:
     """Return the cumulative sum to continue from for rows starting at first_time.
 
-    Uses the last stored row before first_time. Without one, an existing row at
-    first_time keeps its own base, so stored sums are never shifted. Otherwise
-    the fallback applies: the last stored sum before the lookback, or 0.
+    In order: the last stored row before first_time; the own base of a stored
+    row at first_time, so stored sums are never shifted; the last stored row
+    found further back; and 0 for a statistic without earlier rows.
     """
     preceding = [row for stat_start, row in existing_stats if stat_start < first_time]
     if preceding:
@@ -66,7 +81,40 @@ def _sum_before(
         existing_state = _numeric_tariff_value(first_existing.get("state"))
         if existing_sum is not None and existing_state is not None:
             return existing_sum - existing_state
-    return fallback
+
+    executor = _recorder_helper("get_instance", get_instance)(hass).async_add_executor_job
+    earlier = _stored_rows(
+        await executor(
+            _recorder_helper("statistics_during_period", statistics_during_period),
+            hass,
+            first_time - SUM_DEEP_LOOKBACK,
+            first_time,
+            {statistic_id},
+            "hour",
+            None,
+            {"sum"},
+        ),
+        statistic_id,
+    )
+    if not earlier:
+        # get_last_statistics returns the newest row overall, so it only helps
+        # when nothing is stored at or after first_time.
+        earlier = [
+            (start, row)
+            for start, row in _stored_rows(
+                await executor(
+                    _recorder_helper("get_last_statistics", get_last_statistics),
+                    hass,
+                    1,
+                    statistic_id,
+                    True,
+                    {"sum"},
+                ),
+                statistic_id,
+            )
+            if start < first_time
+        ]
+    return (_numeric_tariff_value(earlier[-1][1].get("sum")) or 0.0) if earlier else 0.0
 
 
 def _restarted_starts(
@@ -75,7 +123,9 @@ def _restarted_starts(
     """Return starts of stored rows whose sum restarted at 0 despite earlier usage.
 
     Versions up to 1.5.1 did this on the first hour after a missing day. Only
-    this exact signature is repaired, so sums a user adjusted stay untouched.
+    this exact signature triggers a repair; a sum that merely differs from the
+    running total, such as one adjusted by the user, does not. Rows after any
+    rewritten hour are always rewritten too, continuing from the row before it.
     """
     restarted: set[datetime] = set()
     previous_sum: float | None = None
@@ -122,7 +172,6 @@ async def async_insert_statistics(
     helper_stats_period = _recorder_helper(
         "statistics_during_period", statistics_during_period
     )
-    helper_last_stats = _recorder_helper("get_last_statistics", get_last_statistics)
 
     for sensor_type, is_cost, data_list, p_map in [
         ("import_usage", False, import_data, price_map),
@@ -158,7 +207,8 @@ async def async_insert_statistics(
             for data in data_list
             if (start_time := _parse_api_datetime(data.get("startDate"))) is not None
         ]
-        parsed_data.sort(key=lambda item: item[0])
+        # A repeated hour would be counted twice and rewritten on every refresh.
+        parsed_data = sorted(dict(parsed_data).items(), key=lambda item: item[0])
         if not parsed_data:
             continue
 
@@ -211,34 +261,8 @@ async def async_insert_statistics(
             {"state", "sum"},
         )
 
-        existing_stats: list[tuple[datetime, dict[str, Any]]] = []
-        if statistic_id in stat and stat[statistic_id]:
-            existing_stats = [
-                (stat_start, row)
-                for row in stat[statistic_id]
-                if (stat_start := _stat_start_datetime(row.get("start"))) is not None
-            ]
-            existing_stats.sort(key=lambda item: item[0])
-
+        existing_stats = _stored_rows(stat, statistic_id)
         existing_by_start = dict(existing_stats)
-        fallback_sum = 0.0
-        if not existing_stats:
-            # Nothing stored in or shortly before the window: continue from the
-            # last stored row at any distance instead of restarting at 0.
-            last = await helper_get_instance(hass).async_add_executor_job(
-                helper_last_stats,
-                hass,
-                1,
-                statistic_id,
-                True,
-                {"sum"},
-            )
-            last_rows = last.get(statistic_id) if isinstance(last, dict) else None
-            if last_rows:
-                last_start = _stat_start_datetime(last_rows[0].get("start"))
-                if last_start is not None and last_start < from_time:
-                    fallback_sum = _numeric_tariff_value(last_rows[0].get("sum")) or 0.0
-
         restarted = _restarted_starts(existing_stats)
         write_from = None
         for index, (start_time, value) in enumerate(desired_values):
@@ -260,7 +284,9 @@ async def async_insert_statistics(
         if write_from is None:
             continue
 
-        running_sum = _sum_before(existing_stats, desired_values[write_from][0], fallback_sum)
+        running_sum = await _async_sum_before(
+            hass, statistic_id, existing_stats, desired_values[write_from][0]
+        )
 
         statistics = []
         for start_time, value in desired_values[write_from:]:

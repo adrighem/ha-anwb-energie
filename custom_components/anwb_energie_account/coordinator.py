@@ -111,6 +111,7 @@ from .time_utils import (
     _local_date_for_api_datetime,
     _normalize_api_datetime_key,
     _parse_api_datetime,
+    _prior_year_tail_boundaries,
     _provider_tariff_dates_for_local_day,
     _split_rows_at,
     _stat_start_datetime,
@@ -1043,9 +1044,15 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
         )
 
         current_month_start = now.date().replace(day=1)
-        electricity_hourly_days = _used_local_dates(import_data)
-        electricity_hourly_days.update(_used_local_dates(export_data))
-        gas_hourly_days = _used_local_dates(gas_data) if has_gas else set()
+        # Prior-month rows only feed the statistics import. Their tariff days
+        # join the same fetch; price maps are only read by row timestamp.
+        prior_year_tail = await self._async_fetch_prior_year_tail(now, has_gas, month_start_utc)
+        import_tail = prior_year_tail["electricity"] + import_tail
+        export_tail = prior_year_tail["production"] + export_tail
+        gas_tail = prior_year_tail["gas"] + gas_tail if has_gas else []
+        electricity_hourly_days = _used_local_dates(import_tail + import_data)
+        electricity_hourly_days.update(_used_local_dates(export_tail + export_data))
+        gas_hourly_days = _used_local_dates(gas_tail + gas_data) if has_gas else set()
 
         electricity_daily_dates: set[date] = set()
         gas_daily_dates: set[date] = set()
@@ -1506,16 +1513,13 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
                 else None
             )
 
-        tail_price_map, tail_export_price_map, tail_gas_price_map = (
-            await self._async_statistics_tail_prices(import_tail, export_tail, gas_tail)
-        )
         await self._insert_statistics(
             import_tail + import_data,
             export_tail + export_data,
-            {**tail_price_map, **price_map},
+            price_map,
             gas_tail + gas_data,
-            {**tail_gas_price_map, **gas_price_map},
-            export_price_map={**tail_export_price_map, **export_price_map},
+            gas_price_map,
+            export_price_map=export_price_map,
             skip_missing_tariff_before=month_start_utc,
         )
 
@@ -1598,57 +1602,45 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
             "account_address": getattr(self, "_account_address", None),
         }
 
-    async def _async_statistics_tail_prices(
+    async def _async_fetch_prior_year_tail(
         self,
-        import_tail: list[dict[str, Any]],
-        export_tail: list[dict[str, Any]],
-        gas_tail: list[dict[str, Any]],
-    ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
-        """Return all-in, export and gas prices for prior-month statistics rows.
+        now: datetime,
+        has_gas: bool,
+        month_start: datetime,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch the last days of December for statistics, early in January.
 
-        These prices only value statistics. A failed day is logged and left out:
-        the cost statistics then skip its hours and backfill them later.
+        A query that starts before 1 January is unverified against the ANWB
+        API, so it is kept apart from the queries the sensors rely on. A
+        failure or an empty answer only leaves those days out of the statistics.
         """
-
-        async def day_prices(commodity: Commodity, local_day: date) -> HourlyTariffData | None:
-            try:
-                return await self.tariff_cache.async_get_hourly_day(
-                    commodity,
-                    local_day,
-                    lambda: self._async_fetch_hourly_tariffs(commodity, local_day),
-                )
-            except KrakenTokenExpired:
-                raise
-            except Exception as err:
-                _LOGGER.warning(
-                    "Failed to fetch %s tariffs for prior-month statistics on %s: %s",
-                    commodity,
-                    local_day,
-                    err,
-                )
-                return None
-
-        electricity_days = sorted(_used_local_dates(import_tail) | _used_local_dates(export_tail))
-        gas_days = sorted(_used_local_dates(gas_tail))
+        tail: dict[str, list[dict[str, Any]]] = {"electricity": [], "production": [], "gas": []}
+        boundaries = _prior_year_tail_boundaries(now)
+        if boundaries is None:
+            return tail
+        start, end, contract_start = boundaries
+        kinds = ["electricity", "production", *(["gas"] if has_gas else [])]
         results = await asyncio.gather(
-            *(day_prices("electricity", day) for day in electricity_days),
-            *(day_prices("gas", day) for day in gas_days),
+            *(
+                self._async_fetch_data(
+                    "https://api.anwb.nl/energy/energy-services/v1/accounts/"
+                    f"{self._account_number}/{kind}/cache"
+                    f"?startDate={start}&endDate={end}"
+                    f"&contractStartDate={contract_start}&interval=HOUR",
+                    self._kraken_token,
+                )
+                for kind in kinds
+            ),
+            return_exceptions=True,
         )
-        price_map: dict[str, float] = {}
-        market_price_map: dict[str, float] = {}
-        gas_price_map: dict[str, float] = {}
-        for result in results[: len(electricity_days)]:
-            if result is not None:
-                price_map.update(result.all_in_prices)
-                market_price_map.update(result.market_prices)
-        for result in results[len(electricity_days) :]:
-            if result is not None:
-                gas_price_map.update(result.all_in_prices)
-        return (
-            price_map,
-            _build_export_price_map(price_map, market_price_map),
-            gas_price_map,
-        )
+        for kind, result in zip(kinds, results, strict=True):
+            if isinstance(result, KrakenTokenExpired):
+                raise result
+            if isinstance(result, Exception):
+                _LOGGER.warning("Failed to fetch December %s statistics rows: %s", kind, result)
+                continue
+            tail[kind] = _split_rows_at(result.get("data", []) or [], month_start)[0]
+        return tail
 
     async def _insert_statistics(
         self,
