@@ -325,7 +325,7 @@ async def test_failed_exchange_keeps_the_login_request_for_a_retry(
 
 
 @pytest.mark.asyncio
-async def test_refusal_reason_is_logged_without_the_code(flow, caplog):
+async def test_only_the_standard_error_code_of_a_refusal_is_logged(flow, caplog):
     form_result = await flow.async_step_user()
     session = _token_session(
         {
@@ -339,7 +339,8 @@ async def test_refusal_reason_is_logged_without_the_code(flow, caplog):
         await _submit(flow.async_step_user, _app_callback_url(form_result), session)
 
     assert "HTTP 400" in caplog.text
-    assert "invalid_grant: code <code> expired" in caplog.text
+    assert "invalid_grant" in caplog.text
+    assert "expired" not in caplog.text
     assert "test-authorization-code" not in caplog.text
 
 
