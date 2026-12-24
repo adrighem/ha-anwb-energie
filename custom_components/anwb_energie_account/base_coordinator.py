@@ -63,14 +63,14 @@ class ANWBBaseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         """Refresh, retrying once with a new token when Kraken rejects it."""
         try:
-            return await self._async_refresh()
+            return await self._async_fetch_fresh()
         except ConfigEntryAuthFailed:
             raise
         except KrakenTokenExpired:
             _LOGGER.debug("Kraken token expired, refreshing and retrying")
             self._kraken_token = None
             try:
-                return await self._async_refresh()
+                return await self._async_fetch_fresh()
             except ConfigEntryAuthFailed:
                 raise
             except Exception as retry_err:
@@ -84,7 +84,7 @@ class ANWBBaseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise
             return cached
 
-    async def _async_refresh(self) -> dict[str, Any]:
+    async def _async_fetch_fresh(self) -> dict[str, Any]:
         data = await self._async_update_data_internal()
         self.last_successful_update = dt_util.utcnow()
         return data

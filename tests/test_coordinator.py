@@ -4400,3 +4400,31 @@ async def test_account_overview_refusal_with_token_service_down(auth_mock):
     assert data["electricity_import_month_to_date_cost"] is not None
     assert data["last_meter_reading_received"] is None
     assert data["predicted_annual_settlement"] == 99.25
+
+
+# Methods and attributes of Home Assistant's DataUpdateCoordinator. The tests
+# replace that class with a stand-in, so reusing one of these names for
+# something else only fails in a real installation.
+_HOME_ASSISTANT_COORDINATOR_NAMES = {
+    "_async_refresh",
+    "_async_setup",
+    "_handle_refresh_interval",
+    "_schedule_refresh",
+    "_unschedule_refresh",
+    "async_refresh",
+    "async_request_refresh",
+    "async_set_updated_data",
+    "async_shutdown",
+}
+
+
+@pytest.mark.parametrize(
+    "coordinator_class",
+    [
+        base_coordinator.ANWBBaseCoordinator,
+        coord_mod.ANWBConsumptionCoordinator,
+        coord_mod.ANWBPricingCoordinator,
+    ],
+)
+def test_coordinators_do_not_shadow_home_assistant_methods(coordinator_class):
+    assert not _HOME_ASSISTANT_COORDINATOR_NAMES & set(vars(coordinator_class))
