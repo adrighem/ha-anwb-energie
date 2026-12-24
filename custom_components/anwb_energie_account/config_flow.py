@@ -65,7 +65,7 @@ def _validated_tokens(token_data: Any) -> dict[str, Any]:
 
 # Error codes of RFC 6749 section 5.2. Only these are logged: free text from
 # the login service could repeat part of the login transaction.
-_OAUTH_ERRORS = frozenset(
+_TOKEN_ERRORS = frozenset(
     {
         "invalid_request",
         "invalid_client",
@@ -77,15 +77,14 @@ _OAUTH_ERRORS = frozenset(
 )
 
 
-async def _async_oauth_error(resp: aiohttp.ClientResponse) -> str:
+async def _async_refusal_reason(resp: aiohttp.ClientResponse) -> str:
     """Return the standard OAuth error code of a refused token request."""
     try:
         body = await resp.json(content_type=None)
     except (aiohttp.ClientError, ValueError):
         return "unreadable"
     error = body.get("error") if isinstance(body, dict) else None
-    # Hand back our own constant, never a value taken from the response.
-    return next((known for known in _OAUTH_ERRORS if known == error), "other")
+    return error if error in _TOKEN_ERRORS else "other"
 
 
 def _exchange_error(err: Exception) -> str:
@@ -149,7 +148,7 @@ class ANWBConfigFlow(ConfigFlow, domain=DOMAIN):
                     "ANWB %s login answered HTTP %s to the authorization code: %s",
                     provider.key,
                     resp.status,
-                    await _async_oauth_error(resp),
+                    await _async_refusal_reason(resp),
                 )
             resp.raise_for_status()
             token_data = await resp.json()
