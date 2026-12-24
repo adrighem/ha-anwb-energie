@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-import importlib.util
 import json
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +14,7 @@ import pytest
 
 from scripts import anwb_api_probe as probe
 from scripts import anwb_probe_current_month as current_month
+from tests.isolated_import import load_integration_module
 
 _ROOT = Path(__file__).resolve().parents[1]
 _INTEGRATION = _ROOT / "custom_components" / "anwb_energie_account"
@@ -24,14 +23,12 @@ ACCOUNT_SENTINEL = "A-SENTINEL-ACCOUNT-123"
 
 
 def _coordinator_boundaries() -> Any:
-    """Load the coordinator's boundary helper without Home Assistant."""
-    time_utils_path = _INTEGRATION / "time_utils.py"
-    source_file = time_utils_path if time_utils_path.exists() else _INTEGRATION / "coordinator.py"
-    source = source_file.read_text(encoding="utf-8")
+    """Load the integration's boundary helper without Home Assistant."""
+    source = (_INTEGRATION / "time_utils.py").read_text(encoding="utf-8")
     wanted = {
-        "_as_utc",
-        "_format_account_cache_datetime",
-        "_account_cache_query_boundaries",
+        "as_utc",
+        "format_account_cache_datetime",
+        "account_cache_query_boundaries",
     }
     nodes = [
         node
@@ -44,19 +41,8 @@ def _coordinator_boundaries() -> Any:
         "timedelta": timedelta,
         "timezone": timezone,
     }
-    exec(compile(ast.Module(nodes, type_ignores=[]), "coordinator", "exec"), namespace)
-    return namespace["_account_cache_query_boundaries"]
-
-
-def _kraken_costs() -> Any:
-    spec = importlib.util.spec_from_file_location(
-        "kraken_costs_probe_parity", _INTEGRATION / "kraken_costs.py"
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    exec(compile(ast.Module(nodes, type_ignores=[]), "time_utils", "exec"), namespace)
+    return namespace["account_cache_query_boundaries"]
 
 
 @pytest.mark.parametrize(
@@ -216,7 +202,8 @@ def test_fixed_cost_helper_parity_with_integration(
     rows: list[dict[str, Any]],
     _expected: float | None,
 ) -> None:
-    helper = getattr(_kraken_costs(), "sum_account_cache_fixed_costs", None)
+    account_cache = load_integration_module("account_cache")
+    helper = getattr(account_cache, "sum_account_cache_fixed_costs", None)
     if helper is None:
         pytest.skip("integration helper is not on this branch yet")
 

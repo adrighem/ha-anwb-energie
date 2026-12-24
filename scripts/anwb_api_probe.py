@@ -15,6 +15,7 @@ import time
 import warnings
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as dt_time
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn
@@ -37,10 +38,52 @@ TENANT_ID = "49acae90-1d8b-46a5-943a-33da44624219"
 REDIRECT_URI = f"https://login.anwb.nl/{TENANT_ID}/login/callback"
 AUTHORIZE_URL = f"https://login.anwb.nl/{TENANT_ID}/login/authorize"
 TOKEN_URL = f"https://login.anwb.nl/{TENANT_ID}/login/token"
+
+
+@dataclass(frozen=True)
+class LoginProvider:
+    """OAuth2 settings of one ANWB login system."""
+
+    authorize_url: str
+    token_url: str
+    client_id: str
+    redirect_uri: str
+    scope: str
+
+
+# ANWB moves customers from Akamai to OneWelcome in batches. OneWelcome only
+# accepts the app's custom-scheme redirect, which no browser can open: copy the
+# nl.anwb.energy:// address the login ends on.
+LOGIN_PROVIDERS = {
+    "akamai": LoginProvider(
+        AUTHORIZE_URL,
+        TOKEN_URL,
+        CLIENT_ID,
+        REDIRECT_URI,
+        "openid profile email offline_access",
+    ),
+    "onewelcome": LoginProvider(
+        "https://login.anwb.nl/oauth/v1/authorize",
+        "https://login.anwb.nl/oauth/v1/token",
+        "energie-client",
+        "nl.anwb.energy://authorizationredirect",
+        # The only scope this client is allowed; others give invalid_scope.
+        "openid",
+    ),
+}
+DEFAULT_LOGIN_PROVIDER = "akamai"
+
+
+def _login_provider(stored: dict[str, Any]) -> tuple[str, LoginProvider]:
+    """Return the provider a state or token file was created with."""
+    name = stored.get("provider", DEFAULT_LOGIN_PROVIDER)
+    if name not in LOGIN_PROVIDERS:
+        raise ProbeError("Stored login provider is unknown. Run login-url again.")
+    return name, LOGIN_PROVIDERS[name]
 KRAKEN_TOKEN_URL = "https://api.anwb.nl/energy/energy-services/v1/auth/kraken-token"
 GRAPHQL_URL = "https://api.anwb-kraken.energy/v1/graphql/"
 ACCOUNT_CACHE_BASE = "https://api.anwb.nl/energy/energy-services/v1/accounts"
-TARIFF_BASE = "https://api.anwb.nl/energy/energy-services/v2/tarieven"
+TARIFF_BASE = "https://api.anwb.nl/energy/energy-services/v1/tarieven"
 
 PROBE_DIR = Path(".anwb-api-probe")
 STATE_FILE = PROBE_DIR / "state.json"
@@ -58,7 +101,8 @@ class ProbeWindow:
     end: date
     intervals: tuple[str, ...]
     # Exact integration query strings (start, end, contractStart) and the
-    # moment they were computed; set only for the current_month window.
+    # moment they were computed; set only for the current_month window. Other
+    # windows are queried from local midnight to local midnight.
     query_bounds: tuple[str, str, str] | None = None
     reference_time: datetime | None = None
 
@@ -240,16 +284,26 @@ def _hour_key(value: str | None) -> str | None:
     )
 
 
-def _date_time_start(value: date) -> str:
-    return f"{value.isoformat()}T00:00:00.000Z"
+def _local_midnight(value: date) -> str:
+    """Return the UTC timestamp of Europe/Amsterdam midnight on ``value``.
+
+    The account cache marks every row ``hasGap: true`` and zeroes its cost
+    fields unless both request boundaries fall on local midnight, and the
+    tariff endpoints null a bucket that is only partly inside the range
+    (verified 2026-12-24). Query whole local days with exact boundaries.
+    """
+    if ZoneInfo is not None:
+        local = datetime.combine(value, dt_time.min, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    else:  # pragma: no cover
+        local = datetime.combine(value, dt_time.min).astimezone()
+    utc = local.astimezone(timezone.utc)
+    return f"{utc.isoformat(timespec='milliseconds').removesuffix('+00:00')}Z"
 
 
-def _date_time_end(value: date) -> str:
-    return f"{value.isoformat()}T23:59:59.999Z"
-
-
-def command_login_url(_: argparse.Namespace) -> int:
+def command_login_url(args: argparse.Namespace) -> int:
     """Generate a PKCE login URL and persist the verifier locally."""
+    provider_name = getattr(args, "provider", DEFAULT_LOGIN_PROVIDER)
+    provider = LOGIN_PROVIDERS[provider_name]
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
@@ -262,26 +316,29 @@ def command_login_url(_: argparse.Namespace) -> int:
         {
             "code_verifier": verifier,
             "state": state,
+            "provider": provider_name,
             "created_at": datetime.now(timezone.utc).isoformat(),
         },
     )
 
     params = {
         "response_type": "code",
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
-        "scope": "openid profile email offline_access",
+        "client_id": provider.client_id,
+        "redirect_uri": provider.redirect_uri,
+        "scope": provider.scope,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "state": state,
     }
-    print(f"{AUTHORIZE_URL}?{urlencode(params)}")
+    print(f"{provider.authorize_url}?{urlencode(params)}")
     print(f"\nSaved PKCE verifier in ignored file: {STATE_FILE}")
     return 0
 
 
-def _extract_code(callback_url: str) -> tuple[str, str]:
-    expected = urlparse(REDIRECT_URI)
+def _extract_code(
+    callback_url: str, redirect_uri: str = REDIRECT_URI
+) -> tuple[str, str]:
+    expected = urlparse(redirect_uri)
     try:
         parsed = urlparse(callback_url)
         expected_port = expected.port
@@ -386,7 +443,8 @@ def _exchange_callback(callback_url: str) -> dict[str, Any]:
     if not isinstance(verifier, str) or not verifier:
         raise ProbeError(f"Missing PKCE verifier. Run login-url first: {STATE_FILE}")
 
-    code, callback_state = _extract_code(callback_url)
+    provider_name, provider = _login_provider(state)
+    code, callback_state = _extract_code(callback_url, provider.redirect_uri)
     expected_state = state.get("state")
     if not isinstance(expected_state, str) or not expected_state:
         raise ProbeError(f"Missing login state. Run login-url first: {STATE_FILE}")
@@ -398,12 +456,12 @@ def _exchange_callback(callback_url: str) -> dict[str, Any]:
 
     response = _request_json(
         "POST",
-        TOKEN_URL,
+        provider.token_url,
         form={
             "grant_type": "authorization_code",
-            "client_id": CLIENT_ID,
+            "client_id": provider.client_id,
             "code": code,
-            "redirect_uri": REDIRECT_URI,
+            "redirect_uri": provider.redirect_uri,
             "code_verifier": verifier,
         },
     )
@@ -417,6 +475,7 @@ def _exchange_callback(callback_url: str) -> dict[str, Any]:
         payload,
         operation="OAuth token exchange",
     )
+    tokens["oauth"]["provider"] = provider_name
     tokens.pop("kraken", None)
     _write_secret_json(TOKEN_FILE, tokens)
     return tokens["oauth"]
@@ -430,12 +489,13 @@ def _refresh_oauth_token(tokens: dict[str, Any]) -> dict[str, Any]:
             "No refresh token cached. Run login-url, then probe with --callback."
         )
 
+    provider_name, provider = _login_provider(oauth)
     response = _request_json(
         "POST",
-        TOKEN_URL,
+        provider.token_url,
         form={
             "grant_type": "refresh_token",
-            "client_id": CLIENT_ID,
+            "client_id": provider.client_id,
             "refresh_token": refresh_token,
         },
     )
@@ -450,6 +510,7 @@ def _refresh_oauth_token(tokens: dict[str, Any]) -> dict[str, Any]:
     )
     if not refreshed.get("refresh_token"):
         refreshed["refresh_token"] = refresh_token
+    refreshed["provider"] = provider_name
     tokens["oauth"] = refreshed
     tokens.pop("kraken", None)
     _write_secret_json(TOKEN_FILE, tokens)
@@ -619,9 +680,9 @@ def _fetch_cache(
     if window.query_bounds is not None:
         start, end, contract_start = window.query_bounds
     else:
-        start = _date_time_start(window.start)
-        end = _date_time_end(window.end)
-        contract_start = _date_time_start(date(window.start.year, 1, 1))
+        start = _local_midnight(window.start)
+        end = _local_midnight(window.end + timedelta(days=1))
+        contract_start = _local_midnight(date(window.start.year, 1, 1))
     url = (
         f"{ACCOUNT_CACHE_BASE}/{account_number}/{endpoint}/cache"
         f"?startDate={start}&endDate={end}"
@@ -640,8 +701,8 @@ def _fetch_tariff_map(kind: str, start: date, end: date) -> dict[str, float]:
     while day <= end:
         url = (
             f"{TARIFF_BASE}/{kind}"
-            f"?startDate={_date_time_start(day)}"
-            f"&endDate={_date_time_end(day)}"
+            f"?startDate={_local_midnight(day)}"
+            f"&endDate={_local_midnight(day + timedelta(days=1))}"
             "&interval=HOUR"
         )
         response = _request_json("GET", url)
@@ -944,6 +1005,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     login = subparsers.add_parser("login-url", help="Print a PKCE login URL")
+    login.add_argument(
+        "--provider",
+        choices=sorted(LOGIN_PROVIDERS),
+        default=DEFAULT_LOGIN_PROVIDER,
+        help="Login system to use. The callback and refresh follow this choice.",
+    )
     login.set_defaults(func=command_login_url)
 
     probe = subparsers.add_parser(

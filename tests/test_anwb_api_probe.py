@@ -10,6 +10,7 @@ import stat
 from datetime import date
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -367,3 +368,146 @@ def test_unexpected_error_details_are_not_printed(
     assert SENTINEL_SECRET not in captured.out
     assert SENTINEL_SECRET not in captured.err
     assert "response details were not exposed" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("day", "expected"),
+    [
+        (date(2026, 12, 23), "2026-12-22T23:00:00.000Z"),
+        (date(2026, 7, 1), "2026-06-30T22:00:00.000Z"),
+        (date(2026, 1, 1), "2025-12-31T23:00:00.000Z"),
+    ],
+)
+def test_local_midnight_is_the_utc_instant_of_amsterdam_midnight(
+    day: date, expected: str
+) -> None:
+    assert probe._local_midnight(day) == expected
+
+
+def _capture_urls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    urls: list[str] = []
+
+    def fake_request(method: str, url: str, **_kwargs: object) -> probe.JsonResponse:
+        urls.append(url)
+        return probe.JsonResponse(status=200, payload={"data": []}, is_json_object=True)
+
+    monkeypatch.setattr(probe, "_request_json", fake_request)
+    return urls
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected_start", "expected_end"),
+    [
+        (
+            date(2026, 11, 10),
+            date(2026, 11, 12),
+            "2026-11-09T23:00:00.000Z",
+            "2026-11-12T23:00:00.000Z",
+        ),
+        # The day the clocks go forward has 23 hours.
+        (
+            date(2026, 3, 29),
+            date(2026, 3, 29),
+            "2026-03-28T23:00:00.000Z",
+            "2026-03-29T22:00:00.000Z",
+        ),
+    ],
+)
+def test_closed_cache_window_is_queried_from_local_midnight_to_local_midnight(
+    monkeypatch: pytest.MonkeyPatch,
+    start: date,
+    end: date,
+    expected_start: str,
+    expected_end: str,
+) -> None:
+    urls = _capture_urls(monkeypatch)
+    window = probe.ProbeWindow("closed", start, end, ("HOUR",))
+
+    probe._fetch_cache("account", "kraken", "electricity", "HOUR", window)
+
+    assert urls == [
+        f"{probe.ACCOUNT_CACHE_BASE}/account/electricity/cache"
+        f"?startDate={expected_start}&endDate={expected_end}"
+        "&contractStartDate=2025-12-31T23:00:00.000Z&interval=HOUR"
+    ]
+
+
+def test_cache_window_with_query_bounds_is_sent_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    urls = _capture_urls(monkeypatch)
+    window = probe.ProbeWindow(
+        "current_month",
+        date(2026, 12, 1),
+        date(2026, 12, 31),
+        ("HOUR",),
+        query_bounds=("start", "end", "contract"),
+    )
+
+    probe._fetch_cache("account", "kraken", "gas", "HOUR", window)
+
+    assert urls == [
+        f"{probe.ACCOUNT_CACHE_BASE}/account/gas/cache"
+        "?startDate=start&endDate=end&contractStartDate=contract&interval=HOUR"
+    ]
+
+
+def test_tariffs_are_requested_per_whole_local_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    urls = _capture_urls(monkeypatch)
+
+    probe._fetch_tariff_map("electricity", date(2026, 11, 10), date(2026, 11, 11))
+
+    # The same version the integration requests.
+    assert probe.TARIFF_BASE.endswith("/v1/tarieven")
+    assert urls == [
+        f"{probe.TARIFF_BASE}/electricity?startDate=2026-11-09T23:00:00.000Z"
+        "&endDate=2026-11-10T23:00:00.000Z&interval=HOUR",
+        f"{probe.TARIFF_BASE}/electricity?startDate=2026-11-10T23:00:00.000Z"
+        "&endDate=2026-11-11T23:00:00.000Z&interval=HOUR",
+    ]
+
+
+
+def test_onewelcome_login_url_uses_the_app_client_and_redirect(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(probe, "PROBE_DIR", tmp_path)
+    monkeypatch.setattr(probe, "STATE_FILE", tmp_path / "state.json")
+
+    args = probe.build_parser().parse_args(["login-url", "--provider", "onewelcome"])
+    assert args.func(args) == 0
+
+    url = capsys.readouterr().out.splitlines()[0]
+    query = parse_qs(urlparse(url).query)
+    assert url.startswith("https://login.anwb.nl/oauth/v1/authorize?")
+    assert query["client_id"] == ["energie-client"]
+    assert query["redirect_uri"] == ["nl.anwb.energy://authorizationredirect"]
+    assert query["scope"] == ["openid"]
+    assert probe._read_json(tmp_path / "state.json")["provider"] == "onewelcome"
+
+
+def test_login_url_defaults_to_akamai(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(probe, "PROBE_DIR", tmp_path)
+    monkeypatch.setattr(probe, "STATE_FILE", tmp_path / "state.json")
+
+    args = probe.build_parser().parse_args(["login-url"])
+    assert args.func(args) == 0
+
+    assert capsys.readouterr().out.startswith(probe.AUTHORIZE_URL)
+    assert probe._read_json(tmp_path / "state.json")["provider"] == "akamai"
+
+
+def test_custom_scheme_callback_is_accepted_for_its_provider_only():
+    redirect = probe.LOGIN_PROVIDERS["onewelcome"].redirect_uri
+    callback = f"{redirect}?code=abc&state=xyz"
+
+    assert probe._extract_code(callback, redirect) == ("abc", "xyz")
+    with pytest.raises(probe.ProbeError):
+        probe._extract_code(callback)
+
+
+def test_unknown_stored_provider_fails_loudly():
+    with pytest.raises(probe.ProbeError):
+        probe._login_provider({"provider": "other"})

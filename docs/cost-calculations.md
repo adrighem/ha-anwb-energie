@@ -32,6 +32,21 @@ statistics of the same year are reused, or the calculation below is used.
 The `cost_source` attribute shows `kraken_statistics` or `calculated`. Gas
 always uses the calculation below.
 
+## Fixed charges reported by ANWB
+
+The fixed-charge and combined-total entities that existing installations still
+have use only figures from ANWB:
+
+1. electricity: the `STANDING_CHARGE_COST` lines above, else the account-cache
+   `vasteKosten` of the current month;
+2. gas: the account-cache `vasteKosten` of the current month.
+
+Without such a figure the fixed charge is unknown, and so is every total that
+includes it: the entities are unavailable and `fixed_cost_source` is
+`unavailable`. No built-in amount replaces it. Grid fees depend on the grid
+operator, and ANWB does not publish every fee in advance. Use your own contract
+amounts as described below.
+
 ## Export credit, market value and dashboard statistic
 
 Three different export numbers exist. They answer different questions and are

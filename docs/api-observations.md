@@ -86,6 +86,8 @@ An account owner reported (issue #30) that every `HOUR` row from
   month-to-date fetch for the `account_cache` fixed-cost source. If any row has
   `hasGap: true` or lacks a numeric total, it uses its hardcoded constants for
   the whole month. Reading only the first row, as before, yielded one hour.
+  Superseded 2026-12-24: there are no constants any more; without a provider
+  figure the fixed costs are unavailable.
 
 ## 2026-10-02 Kraken Measurement Cost Statistics
 
@@ -156,6 +158,7 @@ A public, unauthenticated follow-up checked the v2 electricity and gas tariff
 endpoints with historical multi-day ranges:
 
 - `interval=HOUR` returned HTTP 500 for seven-day and month-long ranges.
+  On 2026-12-24 the same ranges returned HTTP 200, see the 2026-12-24 section.
 - `interval=DAY` returned one daily tariff point per completed day.
 - A January-through-July `interval=DAY` request succeeded for both electricity
   and gas in one request per commodity.
@@ -183,6 +186,10 @@ persisted integration-local tariff cache:
   is available. The combined `DAY` usage for completed prior months must match
   the combined authoritative `MONTH` usage before a cost estimate is published.
 
+Superseded 2026-12-24: the boundaries behaved as literal instants, and the
+integration now sends exact ones (see "Tariff requests since 2026-12-24"). The
+two paragraphs below and the request counts at the end of this section describe
+the earlier padded, per-day requests.
 The tariff API treats `startDate` and `endDate` as Europe/Amsterdam calendar-day
 labels even though the query values end in `Z`. The integration therefore maps
 each Home Assistant local day to the one or two overlapping ANWB day labels,
@@ -236,6 +243,7 @@ Observed configuration and endpoint mapping:
 
 - **Dynamic Tariffs**:
   - The integration's interval endpoints `/v2/tarieven/{electricity,gas}` remain active and are required for querying arbitrary date ranges and intervals (`interval=HOUR`, `interval=DAY`).
+    Superseded 2026-12-24: the integration uses `/v1/tarieven/{electricity,gas}`.
   - Upstream introduced `/v3/tarieven/electricity/actueel` and `/v3/tarieven/gas/actueel` for real-time mobile widgets:
     - `/v3/tarieven/electricity/actueel` requires no query parameters and returns a 72-hour rolling hourly price series (`date`, `marktprijs`, `allInPrijs`) covering yesterday, today, and tomorrow.
     - `/v3/tarieven/gas/actueel` requires no query parameters and returns today's 24 hourly points along with a `currentPrices` object indicating prices `until6` (06:00 gas-day boundary) and `after6`.
@@ -254,6 +262,11 @@ The script writes OAuth/Kraken tokens and redacted reports under
 ```bash
 python scripts/anwb_api_probe.py login-url
 ```
+
+Add `--provider onewelcome` to log in through OneWelcome instead of Akamai.
+That login ends on an `nl.anwb.energy://authorizationredirect?...` address
+which no browser can open: copy it from the address bar or, when the browser
+hides it, from the failed request in the developer tools' network tab.
 
 Open the printed login URL, then run:
 
@@ -287,7 +300,8 @@ electricity, production and gas. Each result gets a `current_month` section with
 gap rows with and without usage, capped contiguous `hasGap` ranges, `vasteKosten`
 sums over all rows and over `hasGap: false` rows, and the value the integration's
 `sum_account_cache_fixed_costs` would return (issue #30). Tariff checks are
-skipped for this window.
+skipped for this window. The other windows compare `HOUR` usage with tariffs
+from `/v1/tarieven`, the version the integration requests.
 
 To fetch Kraken `DAY_INTERVAL` statistics with per-line detail (issue #29):
 
@@ -342,3 +356,309 @@ Probe on one account for issue #43, counting rows per local day only.
 - Not verified: an hourly range that starts before 1 January. The account has
   no data before 2026, so empty answers for December 2025 prove nothing.
 - Not verified: `gas/cache`, because the account has no gas.
+
+## 2026-12-24 Android App 7.31.0 And Tariff Range Probe
+
+App `nl.anwb.energie` 7.31.0 (build `1335`, updated on Google Play on
+2026-12-22) was pulled from a phone with `adb` and compared with 7.4.0 (build
+`1328`, from a public mirror). Both carry the same signing certificate, use
+Expo SDK 57 and ship a Hermes bytecode bundle, read with `hermes-dec`. No
+6.30.1 copy was kept, so "new" below means new since 7.4.0 unless stated.
+Public tariff endpoints were probed without a token. Authenticated endpoints
+were re-probed the same day, see the next section.
+
+### Unchanged for the integration
+
+- Android client ID, Akamai OAuth URLs, `/v1/auth/kraken-token`, the
+  account-cache paths and their four query parameters, and both
+  `/v2/tarieven` paths are still present.
+- `/v1/min-supported-mobile-app-version` returned
+  `{"ios":"1355","android":"1335"}`: 7.31.0 is the minimum Android build.
+
+### Login migration to OneWelcome
+
+- 7.31.0 defines a remote feature flag `onewelcome-login`, default `false`,
+  with the description "Logs customers in with OneWelcome instead of Akamai.
+  Rolled out in batches." In 7.4.0 the same switch was only a developer
+  setting.
+- OneWelcome issuer: `https://login.anwb.nl/oauth`, client `energie-client`,
+  redirect scheme `nl.anwb.energy`, path `authorizationredirect`. Its public
+  discovery document lists `/oauth/v1/authorize` and `/oauth/v1/token`.
+- The integration uses the Akamai login (`login.anwb.nl/<tenant>/login`),
+  whose discovery document still answered on 2026-12-24.
+- The app posts a JSON body to `/v1/auth/kraken-token` with `appVersion`,
+  `appFingerprint`, `appBuildNumber`, `appLaunchSource`, `platform` and
+  `authProvider` (`akamai` or `onewelcome`). The integration sends no body.
+- When the flag changes, the app logs the user out to switch provider.
+- Login test with a customer account that the app still logs in through
+  Akamai (2026-12-24, `scripts/anwb_api_probe.py login-url --provider
+  onewelcome`):
+    - OneWelcome forwards the login to Akamai through a broker
+      (`acr: urn:onewelcome:broker:v1:anwbakamai:default`), so an Akamai
+      account can log in before its migration.
+    - `energie-client` is a public client with PKCE `S256`. The only accepted
+      redirect is `nl.anwb.energy://authorizationredirect` and the only
+      accepted scope is `openid` (`offline_access` gives `invalid_scope`).
+      Browsers cannot open that redirect and do not show it in the address
+      bar; it has to be copied from the developer tools.
+    - The token response still contains a refresh token. Access tokens are
+      JWTs valid for 60 minutes; the refresh token is opaque and rotates on
+      every refresh. Its maximum lifetime is unknown.
+    - `/v1/auth/kraken-token` accepts the OneWelcome access token without a
+      request body, also after a refresh, and the Kraken token works as usual.
+    - The device authorization grant is refused for this client
+      (`unauthorized_client`).
+- Not verified: whether Akamai tokens keep working for a migrated customer,
+  when the rollout ends, and how long a OneWelcome refresh token lives.
+- Design implication: OneWelcome works as a fallback login for the
+  integration, at the cost of a developer-tools step for the user. The
+  Akamai login stays the default while it works.
+
+### Endpoints seen in the app
+
+- New in 7.31.0: `/v0/accounts/{nr}/maandbedrag-bounds` (query `maandbedrag`)
+  and `/v0/accounts/{nr}/lichtpunten` with `/lichtpunten/feedback` (a
+  campaign behind the `lichtpunten` feature flag). No endpoint was removed.
+- Present in both versions and missing from the earlier notes:
+  `/v0/accounts/{nr}/end-of-netting`, `/v0/accounts/{nr}/balance`,
+  `/v0/accounts/{nr}/state-of-account`, `/v0/accounts/{nr}/monthly-payment`,
+  `/v1/accounts/{nr}/facturen`, `/v2/accounts/{nr}/invoicing` with
+  `/{invoiceId}/pdf` and `/dashboard-summary`,
+  `/v3/accounts/{nr}/invoicing/dashboard-summary`, `/v1/auth/refresh-token`
+  and `/v1/auth/check-anwb-auth`. `openapi.yaml` lists them under
+  `x-anwb-app-endpoints`, with the response fields observed in the
+  authenticated re-probe.
+- `/v3/accounts/{nr}/tussenstand` is also called with `settlementYear`.
+- Net metering: the app switches at `2027-01-01T00:00:00.000+01:00`, the same
+  instant as `NET_METERING_END_DATE_STR`. Its texts state that from then on
+  there is only an export compensation, without extra export fees. The rate
+  itself is not in the app.
+
+### Ranged tariffs: v1, v2 and v3
+
+The app calls the ranged tariffs through `/v1/tarieven/{electricity,gas}` and
+the current tariffs through `/v3/tarieven/{electricity,gas}/actueel`. Neither
+bundle references `/v2/tarieven/*` (used by the integration up to 1.5.2) or the ranged
+`/v3/tarieven/*` outside the endpoint table.
+
+Probe results for identical queries:
+
+| | v1 | v2 | v3 |
+|---|---|---|---|
+| Response body | same bytes as v2 | same bytes as v1 | same `data` rows |
+| `interval` field | yes | yes | no |
+| `statistics` (min, max, average) | no | no | yes |
+| Used by the app | yes | no | no |
+| Used by the integration | no | yes | no |
+
+Behaviour shared by all three versions:
+
+- `interval` accepts `HOUR`, `DAY`, `MONTH` and `YEAR`. `QUARTER` returns
+  HTTP 400 ("interval should be one of: HOUR, DAY, MONTH or YEAR"), as does a
+  missing `interval`, `startDate` or `endDate`.
+- `startDate` and `endDate` are literal instants. A `00:00:00.000Z` start
+  returned hourly rows from `01:00+01:00` in December and `02:00+02:00` in
+  July. Local-offset values such as `2026-12-20T00:00:00.000+01:00`, which the
+  app sends, are accepted. The Amsterdam calendar-day label reading from
+  2026-07-23 was not reproduced.
+- A bucket has prices only when it lies completely inside the range. A partly
+  covered bucket is still returned, with null prices. This explains the
+  "last hour is null" rule: with `endDate=...T23:59:59.999` the last hour, day,
+  month or year is null, and with the exact boundary (the next midnight) every
+  bucket is priced. It also explains the null first day of a `DAY` request
+  that starts at `00:00:00.000Z`, which is 01:00 or 02:00 Amsterdam time.
+  Checked for all four intervals, including the open current day.
+- Multi-day `HOUR` ranges return HTTP 200 (HTTP 500 on 2026-07-23).
+- Only the first 200 buckets of a response are priced, for every interval;
+  later rows are null. `HOUR` ranges of 9, 61 and 354 days and `DAY` ranges of
+  250 and 300 days each returned exactly 200 priced rows. Eight full days of
+  `HOUR` (192 buckets) fit in one request.
+- v3 `statistics` ignore the null rows.
+- Rows for hours that are not published yet are null.
+
+Design implications (superseded the same day, see "Tariff requests since
+2026-12-24" below):
+
+- No change is required. The integration's padded requests (one trailing day
+  for `HOUR`, one leading and one trailing day for `DAY`, windows of 190 days)
+  remain valid under the partial-bucket rule.
+- v2 is not called by the current app, so it could be withdrawn without
+  affecting the app. v1 returns the same bytes and is the version the app
+  depends on.
+- Possible simplifications, not implemented: end a request on the exact
+  boundary instead of padding a trailing day, and fetch up to eight closed
+  days of `HOUR` tariffs in one request instead of one request per day.
+
+## 2026-12-24 Authenticated Re-Probe
+
+Read-only probe of one account (electricity with solar export, no gas,
+contract start 1 January 2026), using the Akamai login. Only `GET` requests
+and the Kraken token exchange were sent. Endpoints that change account state
+(instalment, payment method, cancellation, feedback) were not called. Raw
+responses stay in the ignored `.anwb-api-probe/reprobe/` directory.
+
+### Authentication
+
+- The Akamai login, the refresh token and `/v1/auth/kraken-token` still work.
+  The ANWB access token is a JWT issued by the Akamai tenant with the Android
+  client ID as audience and a lifetime of 3600 s.
+- `/v1/auth/kraken-token` returned HTTP 201 with `expiresIn: 3599` without a
+  body, with `{"authProvider": "akamai"}` and with
+  `{"authProvider": "onewelcome"}`. The body is neither required nor checked
+  against the token.
+- `/v1/auth/check-anwb-auth` returned `{"success": true}` for the ANWB token
+  and HTTP 401 for the Kraken token. Account endpoints returned HTTP 401
+  (`AE-102`) for the ANWB token.
+- `/v1/tarieven/electricity` returned the same bytes with and without the
+  Kraken token.
+
+### Account cache: `hasGap` follows the request, not the data
+
+Controlled test on a closed window (10 to 12 November, Amsterdam time), where
+only the boundaries changed:
+
+| `startDate` / `endDate` | `hasGap` | Costs |
+|---|---|---|
+| local midnight / local midnight | false on all rows | populated |
+| local midnight / 1 ms before local midnight | true on all rows | zero |
+| local midnight / 1 ms after local midnight | true on all rows | zero |
+| local midnight / mid-hour or noon | true on all rows | zero |
+| 30 minutes past or noon / local midnight | true on all rows | zero |
+| `00:00:00.000Z` / `00:00:00.000Z` (01:00 local) | true on all rows | zero |
+| local midnight / any moment in the future | false on all rows | populated |
+
+- The same holds for `DAY` rows and for `production`. For `MONTH`, a range
+  that ends 1 ms early flags only the last month; a range that ends on a local
+  midnight inside a month is clean.
+- `usage` is identical in every variant. `hasGap` is therefore no statement
+  about missing meter data.
+- A future `endDate` is clamped: the last row ends at the end of the available
+  data, which is a local midnight. Data ran through the previous local day.
+- With aligned boundaries, `vasteKosten` and `variabeleKosten` are populated
+  on `HOUR`, `DAY` and `MONTH` rows, back to the first contract day.
+- This supersedes the earlier readings in this document: the zero costs of
+  2026-06 were caused by the probe's `T00:00:00.000Z` to `T23:59:59.999Z`
+  windows, not by delayed backfill or by the account. The 2026-10 statements
+  "populated when `hasGap` is false" and the 2026-10-23 statement "only `HOUR`
+  rows carry them" described the effect of the request shape. Since
+  2026-12-24 `scripts/anwb_api_probe.py probe` queries its closed windows and
+  its tariffs from local midnight to local midnight.
+- The integration's requests start on a local month or year start and end
+  1 ms before the next local month start, which lies in the future, so they
+  are answered without gaps. A request for a closed period that ends 1 ms
+  before midnight would be flagged.
+
+Other account-cache facts:
+
+- `interval` accepts `HOUR`, `DAY` and `MONTH`. `YEAR` and `QUARTER` return
+  HTTP 400 `INTERVAL_INVALID_VALUE`. `interval` and `contractStartDate` are
+  required.
+- No row limit: a full-year `HOUR` request returned 8568 rows in one response.
+- `contractStartDate` after the requested range returns zero rows. A value
+  years before the contract start changes nothing.
+- Local-offset timestamps (`2026-12-22T00:00:00.000+01:00`) are accepted.
+- An hourly range that starts before 1 January returned rows from the contract
+  start only. The account has no earlier contract, so ranges across a year
+  boundary with data on both sides remain unverified.
+- `gas/cache` returned HTTP 200, `unit: m3` and no rows.
+
+### Account cache costs compared with Kraken
+
+Aligned `MONTH` rows for 2026 next to the Kraken `DAY_INTERVAL` statistics
+summed per month. Amounts are euro including VAT.
+
+- Import, variable: equal in every month. `dynamischeKosten` is
+  `SUPPLIER_DYNAMIC_COST`, `inkoopKosten` is `SUPPLIER_PURCHASING_COST`, and
+  `energieBelasting1 + energieBelasting2` is `ENERGY_TAX_STEP_1`. The cache
+  splits energy tax into bands; Kraken reports one label.
+- Import, fixed: `verminderingEnergieBelasting` equals `ENERGY_TAX_REDUCTION`
+  and `netbeheerKosten` matches `GRID_FEE` within a few cents. The cache books
+  `abonnementsKosten` as a flat 8.50 per month, Kraken spreads
+  `SUPPLIER_FIXED_COST` per day (7.83 to 8.68). Over the year the totals are
+  equal.
+- Export: both agree on kWh and on the market value (`dynamischeKosten`
+  equals `GENERATION_SUPPLIER_DYNAMIC_COST`). They differ on the netting
+  refund. The cache multiplies every exported kWh by purchasing costs and
+  energy tax. Kraken books the refund on the imported kWh of the month. Over
+  2026 the cache credit was 38.54 euro larger than Kraken's, which is the
+  refund rate of 0.1288 euro/kWh on the 299 kWh exported beyond the yearly
+  import.
+- Kraken labels are unchanged: the nine labels listed in the 2026-10
+  sections. The refund kWh equalled the monthly import in all twelve months,
+  including October to December when import exceeded export. Yearly export
+  still exceeds yearly import on this account, so the other case stays
+  unverified.
+
+### Account endpoints from the app
+
+Field lists are in `openapi.yaml` under `x-anwb-app-endpoints`. Notes:
+
+- `/v0/accounts` and `/v0/accounts/{nr}` return the account number, address,
+  `products` (electricity and gas booleans), `hasSmartMeter`, `maandbedrag`,
+  `status`, `contractType` and `validFrom`, the contract start that the app
+  passes as `contractStartDate`.
+- `/v3/accounts/{nr}/tussenstand` needs `maandbedrag` and `contractStartDate`.
+  `settlementYear` is optional: omitted or `2026` gave the 2026 overview,
+  `2027` gave `status: PENDING` with null values. The response holds the
+  instalment bounds, a predicted annual bill and twelve months of `expected`
+  and `actual`. `actual` equals the aligned cache import total plus the cache
+  production total, so it assumes full netting of every exported kWh.
+- `/v0/accounts/{nr}/maandbedrag-bounds` returns `current`, `lowerBound` and
+  `upperBound`. Its bounds differ from those in `tussenstand`.
+- `/v0/accounts/{nr}/end-of-netting` returns a marketing estimate of the
+  yearly impact of the end of net metering (a text range in euro) and a
+  competitor price. It holds no tariff or rate for 2027.
+- Invoices: `/v2/accounts/{nr}/invoicing` (`state`, `amount`, `openAmount` in
+  euro), `/v1/accounts/{nr}/facturen` (pre-signed PDF links that expire within
+  about an hour) and legacy `/v0/accounts/{nr}/bills` (`grossAmount` in cents).
+  `/v0/accounts/{nr}/payments` still returns HTTP 500 (`AE-103`).
+- `/v0/accounts/{nr}/lichtpunten` is a year-in-review campaign with display
+  strings. `/v1/anwb-energy-app-notification` is public and returned `[]`.
+
+### Design implications
+
+- No change is required for the current release.
+- The account cache can serve provider-calculated import costs per hour, day
+  and month when requests are aligned to local midnight, without Kraken
+  GraphQL. Its export credit is not the booked amount.
+- `hasGap: true` should be read as "request not aligned", and the fallback in
+  `sum_account_cache_fixed_costs` as a guard against misaligned requests.
+- Nothing in the app or the API reveals the export compensation that applies
+  from 1 January 2027. Re-run the cache and Kraken comparison after that date.
+
+## Tariff requests since 2026-12-24
+
+The integration's requests were changed to the behaviour verified above. This
+supersedes the v2 endpoint, the padded days, the 190-day overlapping windows,
+the one request per day and the "not implemented" simplifications.
+
+- `/v1/tarieven/{electricity,gas}`, the version the app calls.
+- `startDate` and `endDate` are exact instants formatted
+  `YYYY-MM-DDTHH:MM:SS.000Z`.
+- `HOUR`: from Home Assistant local midnight of the first day to local midnight
+  after the last day, rounded outward to whole UTC hours. At most 8 days per
+  request, shared by all days in that window during one refresh.
+- `DAY`: from Europe/Amsterdam midnight of the day before the first missing date
+  to Amsterdam midnight after the day following the last one, in
+  non-overlapping windows of at most 200 days.
+- A failed shared `HOUR` request affects every day in its window until the next
+  refresh. Cached tariffs stay in use.
+
+## Account endpoints used by the integration
+
+Since 2026-12-24 the consumption refresh (every 6 hours) also sends, with the
+Kraken token:
+
+1. `GET /v0/accounts/{nr}/state-of-account`, for `lastReadingReceivedAt`.
+2. `GET /v0/accounts/{nr}`, for `maandbedrag` and `validFrom`.
+3. `GET /v3/accounts/{nr}/tussenstand` with `maandbedrag` and
+   `contractStartDate` (the UTC form of `validFrom`), without `settlementYear`.
+
+`annualBill.prediction` is exposed unchanged. Its sign is unverified: on the one
+probed account the positive value matched a refund to the customer (instalments
+paid minus net cost). These requests are optional and never fail the refresh.
+A refused token (401 or 403) counts as an ordinary failure, without a token
+refresh, because the usage requests of the same refresh have just proven the
+token. After a failure the earlier meter reading time is kept. The earlier
+`tussenstand` values are kept only while their `annualBill.date` lies ahead;
+after that date, or when there is none, they are unknown.

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import sys
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -23,11 +22,12 @@ from homeassistant.const import CURRENCY_EURO, UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
-from .tariffs import NET_METERING_END_DATE, _numeric_tariff_value
+from .tariff_data import finite_number
+from .tariffs import NET_METERING_END_DATE
 from .time_utils import (
-    _normalize_api_datetime_key,
-    _parse_api_datetime,
-    _stat_start_datetime,
+    normalize_api_datetime_key,
+    parse_api_datetime,
+    stat_start_datetime,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,20 +41,13 @@ SUM_DEEP_LOOKBACK = timedelta(days=62)
 _SUM_ABS_TOLERANCE = 1e-6
 
 
-def _recorder_helper(name: str, fallback: Any) -> Any:
-    coord_mod = sys.modules.get("custom_components.anwb_energie_account.coordinator")
-    if coord_mod and hasattr(coord_mod, name):
-        return getattr(coord_mod, name)
-    return fallback
-
-
 def _stored_rows(stat: Any, statistic_id: str) -> list[tuple[datetime, dict[str, Any]]]:
     """Return the recorder rows of one statistic, oldest first."""
     rows = stat.get(statistic_id) if isinstance(stat, dict) else None
     stored = [
         (stat_start, row)
         for row in rows or []
-        if (stat_start := _stat_start_datetime(row.get("start"))) is not None
+        if (stat_start := stat_start_datetime(row.get("start"))) is not None
     ]
     stored.sort(key=lambda item: item[0])
     return stored
@@ -74,18 +67,18 @@ async def _async_sum_before(
     """
     preceding = [row for stat_start, row in existing_stats if stat_start < first_time]
     if preceding:
-        return _numeric_tariff_value(preceding[-1].get("sum")) or 0.0
+        return finite_number(preceding[-1].get("sum")) or 0.0
     first_existing = next((row for start, row in existing_stats if start == first_time), None)
     if first_existing is not None:
-        existing_sum = _numeric_tariff_value(first_existing.get("sum"))
-        existing_state = _numeric_tariff_value(first_existing.get("state"))
+        existing_sum = finite_number(first_existing.get("sum"))
+        existing_state = finite_number(first_existing.get("state"))
         if existing_sum is not None and existing_state is not None:
             return existing_sum - existing_state
 
-    executor = _recorder_helper("get_instance", get_instance)(hass).async_add_executor_job
+    executor = get_instance(hass).async_add_executor_job
     earlier = _stored_rows(
         await executor(
-            _recorder_helper("statistics_during_period", statistics_during_period),
+            statistics_during_period,
             hass,
             first_time - SUM_DEEP_LOOKBACK,
             first_time,
@@ -103,7 +96,7 @@ async def _async_sum_before(
             (start, row)
             for start, row in _stored_rows(
                 await executor(
-                    _recorder_helper("get_last_statistics", get_last_statistics),
+                    get_last_statistics,
                     hass,
                     1,
                     statistic_id,
@@ -114,7 +107,7 @@ async def _async_sum_before(
             )
             if start < first_time
         ]
-    return (_numeric_tariff_value(earlier[-1][1].get("sum")) or 0.0) if earlier else 0.0
+    return (finite_number(earlier[-1][1].get("sum")) or 0.0) if earlier else 0.0
 
 
 def _restarted_starts(
@@ -130,8 +123,8 @@ def _restarted_starts(
     restarted: set[datetime] = set()
     previous_sum: float | None = None
     for stat_start, row in existing_stats:
-        row_sum = _numeric_tariff_value(row.get("sum"))
-        row_state = _numeric_tariff_value(row.get("state"))
+        row_sum = finite_number(row.get("sum"))
+        row_state = finite_number(row.get("state"))
         if (
             previous_sum is not None
             and row_sum is not None
@@ -162,17 +155,6 @@ async def async_insert_statistics(
     continue once the tariff is known. Hours before skip_missing_tariff_before
     are skipped instead, so an old tariff gap cannot hold back newer hours.
     """
-    helper_get_instance = _recorder_helper("get_instance", get_instance)
-    helper_stat_data = _recorder_helper("StatisticData", StatisticData)
-    helper_stat_metadata = _recorder_helper("StatisticMetaData", StatisticMetaData)
-    helper_stat_mean_type = _recorder_helper("StatisticMeanType", StatisticMeanType)
-    helper_add_stats = _recorder_helper(
-        "async_add_external_statistics", async_add_external_statistics
-    )
-    helper_stats_period = _recorder_helper(
-        "statistics_during_period", statistics_during_period
-    )
-
     for sensor_type, is_cost, data_list, p_map in [
         ("import_usage", False, import_data, price_map),
         ("export_usage", False, export_data, price_map),
@@ -205,7 +187,7 @@ async def async_insert_statistics(
         parsed_data = [
             (start_time, data)
             for data in data_list
-            if (start_time := _parse_api_datetime(data.get("startDate"))) is not None
+            if (start_time := parse_api_datetime(data.get("startDate"))) is not None
         ]
         # A repeated hour would be counted twice and rewritten on every refresh.
         parsed_data = sorted(dict(parsed_data).items(), key=lambda item: item[0])
@@ -214,8 +196,8 @@ async def async_insert_statistics(
 
         from_time = parsed_data[0][0]
         start = from_time - SUM_LOOKBACK
-        stat = await helper_get_instance(hass).async_add_executor_job(
-            helper_stats_period,
+        stat = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
             hass,
             start,
             None,
@@ -232,9 +214,9 @@ async def async_insert_statistics(
         for start_time, data in parsed_data:
             usage = data.get("usage", 0.0)
             if is_cost:
-                timestamp = _normalize_api_datetime_key(data.get("startDate"))
+                timestamp = normalize_api_datetime_key(data.get("startDate"))
                 price_cents = (
-                    _numeric_tariff_value(p_map.get(timestamp))
+                    finite_number(p_map.get(timestamp))
                     if timestamp is not None
                     else None
                 )
@@ -246,7 +228,7 @@ async def async_insert_statistics(
                     ):
                         # Keep a stored hour in the running sum; a rewrite that
                         # passes over it must not shift the rows after it.
-                        stored_state = _numeric_tariff_value(
+                        stored_state = finite_number(
                             existing_by_start.get(start_time, {}).get("state")
                         )
                         if stored_state is not None:
@@ -279,7 +261,7 @@ async def async_insert_statistics(
                 write_from = index
                 break
 
-            existing_state = _numeric_tariff_value(existing.get("state"))
+            existing_state = finite_number(existing.get("state"))
             if existing_state is not None and not math.isclose(
                 existing_state,
                 value,
@@ -300,7 +282,7 @@ async def async_insert_statistics(
         for start_time, value in desired_values[write_from:]:
             running_sum += value
             statistics.append(
-                helper_stat_data(
+                StatisticData(
                     start=start_time,
                     state=value,
                     sum=running_sum,
@@ -309,8 +291,8 @@ async def async_insert_statistics(
 
         if statistics:
             name = sensor_type.replace("_", " ").title()
-            metadata = helper_stat_metadata(
-                mean_type=helper_stat_mean_type.NONE,
+            metadata = StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
                 has_sum=True,
                 name=f"ANWB Account {account_number} {name}",
                 source=DOMAIN,
@@ -318,4 +300,4 @@ async def async_insert_statistics(
                 unit_class=unit_class,
                 unit_of_measurement=unit,
             )
-            helper_add_stats(hass, metadata, statistics)
+            async_add_external_statistics(hass, metadata, statistics)

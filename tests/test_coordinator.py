@@ -1,15 +1,18 @@
 # ruff: noqa: E402, E501
 """Test the ANWB Energie Account coordinator."""
 
+import functools
 import importlib
 import sys
 import urllib.parse
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from aiohttp.client_exceptions import ClientResponseError
 
 # Mock homeassistant modules to allow testing without core
 sys.modules["homeassistant"] = MagicMock()
@@ -88,15 +91,49 @@ import datetime  # noqa: E402
 import custom_components.anwb_energie_account as integration_mod  # noqa: E402
 import custom_components.anwb_energie_account.coordinator as coord_mod  # noqa: E402
 
-coord_mod = importlib.reload(coord_mod)
+# Another test file may have imported the integration against its own Home
+# Assistant mocks. Rebind the modules that use its exceptions, dependencies first.
+for _module in (
+    "time_utils",
+    "errors",
+    "dns_fallback",
+    "kraken_client",
+    "kraken_cost_source",
+    "account_overview",
+    "account_usage",
+    "tariff_loading",
+    "base_coordinator",
+    "pricing_coordinator",
+    "coordinator",
+):
+    importlib.reload(
+        importlib.import_module(f"custom_components.anwb_energie_account.{_module}")
+    )
+
+# isort: split
+from custom_components.anwb_energie_account import (
+    base_coordinator,
+    cost_math,
+    kraken_cost_source,
+    statistics_import,
+    tariffs,
+    time_utils,
+)
+from custom_components.anwb_energie_account.account_usage import async_fetch_prior_year_tail
+from custom_components.anwb_energie_account.const import GRAPHQL_URL
+from custom_components.anwb_energie_account.kraken_cost_source import KrakenCostSource
+from custom_components.anwb_energie_account.kraken_graphql import (
+    KRAKEN_MAX_PAGES,
+    KrakenCostError,
+    KrakenDailyCost,
+)
+from custom_components.anwb_energie_account.tariff_cache import DailyTariffData
+
 coord_mod.dt_util.DEFAULT_TIME_ZONE = ZoneInfo("Europe/Amsterdam")
 ANWBConsumptionCoordinator = coord_mod.ANWBConsumptionCoordinator
 ANWBPricingCoordinator = coord_mod.ANWBPricingCoordinator
-DailyTariffData = coord_mod.DailyTariffData
 # The real fetcher, saved before the autouse fixture replaces it.
-REAL_FETCH_KRAKEN_DAILY_COSTS = (
-    ANWBConsumptionCoordinator._async_fetch_kraken_daily_costs
-)
+REAL_FETCH_KRAKEN_DAILY_COSTS = KrakenCostSource.async_fetch_daily_costs
 
 
 @pytest.fixture
@@ -111,9 +148,9 @@ def auth_mock():
 def _kraken_costs_unavailable():
     """Keep calculated costs unless a test provides Kraken statistics itself."""
     with patch.object(
-        ANWBConsumptionCoordinator,
-        "_async_fetch_kraken_daily_costs",
-        new=AsyncMock(side_effect=coord_mod.KrakenCostError("not provided")),
+        KrakenCostSource,
+        "async_fetch_daily_costs",
+        new=AsyncMock(side_effect=KrakenCostError("not provided")),
     ):
         yield
 
@@ -204,7 +241,7 @@ def test_account_cache_query_boundaries_follow_local_calendar_periods(
     expected_year_start,
 ):
     """Test account-cache timestamps preserve local month and year boundaries."""
-    assert coord_mod._account_cache_query_boundaries(now) == (
+    assert time_utils.account_cache_query_boundaries(now) == (
         expected_month_start,
         expected_month_end,
         expected_year_start,
@@ -256,7 +293,7 @@ def test_tariff_coverage_bounds_missing_interval_sample():
         for hour in range(6)
     ]
 
-    usage, cost, coverage = coord_mod._usage_and_variable_cost(data, {})
+    usage, cost, coverage = cost_math.usage_and_variable_cost(data, {})
 
     assert usage == 6.0
     assert cost is None
@@ -277,7 +314,7 @@ def test_current_month_cost_rejects_truncated_hourly_usage():
         "missing_intervals": [],
     }
 
-    cost, reconciled = coord_mod._reconcile_current_month_variable_cost(
+    cost, reconciled = cost_math.reconcile_current_month_variable_cost(
         1.0,
         0.2,
         coverage,
@@ -300,7 +337,7 @@ def test_year_to_date_cost_rejects_truncated_daily_usage():
         "missing_intervals": [],
     }
 
-    cost, coverage = coord_mod._year_to_date_variable_cost(
+    cost, coverage = cost_math.year_to_date_variable_cost(
         [
             {"startDate": "2026-01-01T00:00:00.000Z", "usage": 10.0},
             {"startDate": "2026-04-01T00:00:00.000Z", "usage": 2.0},
@@ -330,7 +367,7 @@ def test_year_to_date_cost_tolerates_rounding_and_missing_zero_days():
         "missing_intervals": [],
     }
 
-    cost, coverage = coord_mod._year_to_date_variable_cost(
+    cost, coverage = cost_math.year_to_date_variable_cost(
         [
             {"startDate": "2026-01-01T00:00:00.000Z", "usage": 10.0},
             {"startDate": "2026-02-01T00:00:00.000Z", "usage": 0.0},
@@ -359,7 +396,7 @@ def test_year_to_date_cost_allows_empty_daily_data_for_zero_closed_usage():
         "missing_intervals": [],
     }
 
-    cost, coverage = coord_mod._year_to_date_variable_cost(
+    cost, coverage = cost_math.year_to_date_variable_cost(
         [{"startDate": "2026-01-01T00:00:00.000Z", "usage": 0.0}],
         [],
         0.4,
@@ -400,12 +437,12 @@ def test_daily_cost_uses_amsterdam_local_dates_across_dst():
         "as_local",
         side_effect=lambda value: value.astimezone(amsterdam),
     ):
-        price_map = coord_mod._daily_tariff_map(tariff_data)
-        closed_data = coord_mod._closed_prior_month_data(
+        price_map = tariffs._daily_tariff_map(tariff_data)
+        closed_data = tariffs.closed_prior_month_data(
             usage_data,
             datetime.date(2026, 4, 1),
         )
-        usage, cost, coverage = coord_mod._daily_usage_and_variable_cost(
+        usage, cost, coverage = cost_math._daily_usage_and_variable_cost(
             closed_data,
             price_map,
         )
@@ -417,81 +454,55 @@ def test_daily_cost_uses_amsterdam_local_dates_across_dst():
     assert coverage["complete"] is True
 
 
-def _complete_utc_hourly_tariffs(
-    start_date: datetime.date,
-    end_date: datetime.date,
+def _emulate_tariff_api(
+    url: str,
     *,
-    all_in_price: float,
+    all_in_price: float | Callable[[datetime.datetime], float] = 20.0,
     market_price: float | None = None,
-    omit_trailing_hour: bool = True,
-) -> list[dict[str, Any]]:
-    """Return realistic UTC tariff rows between start_date and end_date."""
-    current = datetime.datetime.combine(
-        start_date,
-        datetime.time.min,
-        tzinfo=datetime.timezone.utc,
+) -> dict[str, Any]:
+    """Answer a tariff URL like ANWB does.
+
+    Buckets are UTC hours or Europe/Amsterdam days. Only buckets that lie
+    completely inside the requested range are priced, and only the first 200.
+    """
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    start, end = (
+        datetime.datetime.fromisoformat(params[key][0].replace("Z", "+00:00"))
+        for key in ("startDate", "endDate")
     )
-    end = datetime.datetime.combine(
-        end_date + datetime.timedelta(days=1),
-        datetime.time.min,
-        tzinfo=datetime.timezone.utc,
-    )
-    rows = []
-    last_interval = end - datetime.timedelta(hours=1)
+    if params["interval"] == ["HOUR"]:
+        current = start.replace(minute=0, second=0, microsecond=0)
+        step = datetime.timedelta(hours=1)
+    else:
+        amsterdam = ZoneInfo("Europe/Amsterdam")
+        current = datetime.datetime.combine(
+            start.astimezone(amsterdam).date(), datetime.time.min, tzinfo=amsterdam
+        )
+        # Wall-clock arithmetic: the next bucket is the next local midnight.
+        step = datetime.timedelta(days=1)
+
+    rows: list[dict[str, Any]] = []
     while current < end:
-        if omit_trailing_hour and current == last_interval:
-            values = {"allInPrijs": None, "marktprijs": None}
-        else:
-            values = {"allInPrijs": all_in_price}
+        values: dict[str, float | None] = {"allInPrijs": None, "marktprijs": None}
+        if current >= start and current + step <= end and len(rows) < 200:
+            values = {
+                "allInPrijs": all_in_price(current)
+                if callable(all_in_price)
+                else all_in_price
+            }
             if market_price is not None:
                 values["marktprijs"] = market_price
+        timestamp = current.astimezone(datetime.timezone.utc)
         rows.append(
-            {
-                "date": current.strftime("%Y-%m-%dT%H:00:00.000Z"),
-                "values": values,
-            }
+            {"date": timestamp.strftime("%Y-%m-%dT%H:00:00.000Z"), "values": values}
         )
-        current += datetime.timedelta(hours=1)
-    return rows
-
-
-def test_provider_tariff_dates_cover_local_day_across_dst():
-    """Test UTC date ranges containing a local day across DST transitions."""
-    amsterdam = ZoneInfo("Europe/Amsterdam")
-
-    with patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", amsterdam):
-        spring_labels = coord_mod._provider_tariff_dates_for_local_day(
-            datetime.date(2026, 3, 29)
-        )
-        autumn_labels = coord_mod._provider_tariff_dates_for_local_day(
-            datetime.date(2026, 10, 25)
-        )
-        summer_labels = coord_mod._provider_tariff_dates_for_local_day(
-            datetime.date(2026, 7, 23)
-        )
-    with patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", datetime.timezone.utc):
-        utc_labels = coord_mod._provider_tariff_dates_for_local_day(
-            datetime.date(2026, 7, 23)
-        )
-
-    assert spring_labels == (
-        datetime.date(2026, 3, 28),
-        datetime.date(2026, 3, 29),
-    )
-    assert autumn_labels == (
-        datetime.date(2026, 10, 24),
-        datetime.date(2026, 10, 25),
-    )
-    assert summer_labels == (
-        datetime.date(2026, 7, 22),
-        datetime.date(2026, 7, 23),
-    )
-    assert utc_labels == (datetime.date(2026, 7, 23),)
+        current += step
+    return {"data": rows}
 
 
 @pytest.mark.asyncio
-async def test_non_amsterdam_local_day_combines_adjacent_provider_days(auth_mock):
-    """Test another HA timezone is filtered from the padded query range."""
+async def test_non_amsterdam_local_day_requests_its_exact_bounds(auth_mock):
+    """Test another HA timezone asks for its own local day, midnight to midnight."""
     local_day = datetime.date(2026, 7, 23)
     cache = coord_mod.TariffCache(
         None,
@@ -515,13 +526,7 @@ async def test_non_amsterdam_local_day_combines_adjacent_provider_days(auth_mock
 
     async def mock_fetch_side_effect(url, token):
         urls.append(url)
-        return {
-            "data": _complete_utc_hourly_tariffs(
-                datetime.date(2026, 7, 23),
-                datetime.date(2026, 7, 24),
-                all_in_price=20.0,
-            )
-        }
+        return _emulate_tariff_api(url)
 
     with (
         patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", datetime.timezone.utc),
@@ -535,8 +540,10 @@ async def test_non_amsterdam_local_day_combines_adjacent_provider_days(auth_mock
         result = await cache.async_get_hourly_day(
             "electricity",
             local_day,
-            lambda: coordinator._async_fetch_hourly_tariffs(
-                "electricity",
+            functools.partial(
+                coordinator.tariffs.hourly_batch(
+                    "electricity", [local_day]
+                ).async_fetch,
                 local_day,
             ),
         )
@@ -546,13 +553,13 @@ async def test_non_amsterdam_local_day_combines_adjacent_provider_days(auth_mock
     assert max(result.all_in_prices) == "2026-07-23T23:00:00.000Z"
     assert len(urls) == 1
     assert "startDate=2026-07-23T00:00:00.000Z" in urls[0]
-    assert "endDate=2026-07-24T23:59:59.999Z" in urls[0]
+    assert "endDate=2026-07-24T00:00:00.000Z" in urls[0]
     assert all(call.args[1] is None for call in mock_fetch.await_args_list)
 
 
 @pytest.mark.asyncio
-async def test_hourly_tariffs_fetch_with_trailing_null_and_boundary_hours(auth_mock):
-    """Test hourly tariff fetch handles ANWB endpoint boundary nulls (Issue #19)."""
+async def test_hourly_tariffs_price_every_boundary_hour(auth_mock):
+    """Test no hour of a local day is partly covered and left null (Issue #19)."""
     amsterdam = ZoneInfo("Europe/Amsterdam")
     local_day = datetime.date(2026, 9, 1)  # CEST: UTC+2
     cache = coord_mod.TariffCache(
@@ -571,16 +578,7 @@ async def test_hourly_tariffs_fetch_with_trailing_null_and_boundary_hours(auth_m
 
     async def mock_fetch_side_effect(url, token):
         urls.append(url)
-        # Padded query from 2026-08-31 to 2026-09-02; 2026-09-02T23:00:00Z will be null
-        return {
-            "data": _complete_utc_hourly_tariffs(
-                datetime.date(2026, 8, 31),
-                datetime.date(2026, 9, 2),
-                all_in_price=0.25,
-                market_price=0.15,
-                omit_trailing_hour=True,
-            )
-        }
+        return _emulate_tariff_api(url, all_in_price=0.25, market_price=0.15)
 
     with (
         patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", amsterdam),
@@ -594,8 +592,10 @@ async def test_hourly_tariffs_fetch_with_trailing_null_and_boundary_hours(auth_m
         result = await cache.async_get_hourly_day(
             "electricity",
             local_day,
-            lambda: coordinator._async_fetch_hourly_tariffs(
-                "electricity",
+            functools.partial(
+                coordinator.tariffs.hourly_batch(
+                    "electricity", [local_day]
+                ).async_fetch,
                 local_day,
             ),
         )
@@ -610,8 +610,8 @@ async def test_hourly_tariffs_fetch_with_trailing_null_and_boundary_hours(auth_m
     assert all(price == 0.25 for price in result.all_in_prices.values())
     assert all(price == 0.15 for price in result.market_prices.values())
     assert len(urls) == 1
-    assert "startDate=2026-08-31T00:00:00.000Z" in urls[0]
-    assert "endDate=2026-09-02T23:59:59.999Z" in urls[0]
+    assert "startDate=2026-08-31T22:00:00.000Z" in urls[0]
+    assert "endDate=2026-09-01T22:00:00.000Z" in urls[0]
 
 
 @pytest.mark.asyncio
@@ -625,14 +625,8 @@ async def test_non_amsterdam_daily_tariff_range_includes_trailing_provider_day(
 
     async def mock_fetch_side_effect(url, token):
         urls.append(url)
-        return {
-            "data": [
-                {
-                    "date": "2026-07-20T22:00:00.000Z",
-                    "values": {"allInPrijs": 20.0},
-                }
-            ]
-        }
+        # Price each Amsterdam day by its day of month.
+        return _emulate_tariff_api(url, all_in_price=lambda start: float(start.day))
 
     with (
         patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", datetime.timezone.utc),
@@ -648,14 +642,15 @@ async def test_non_amsterdam_daily_tariff_range_includes_trailing_provider_day(
         ) as mock_fetch,
     ):
         mock_fetch.side_effect = mock_fetch_side_effect
-        result = await coordinator._async_fetch_daily_tariffs(
+        result = await coordinator.tariffs.async_fetch_daily(
             "electricity",
             frozenset({datetime.date(2026, 7, 20)}),
         )
 
-    assert result.all_in_prices == {"2026-07-20": 20.0}
-    assert "startDate=2026-07-19T00:00:00.000Z" in urls[0]
-    assert "endDate=2026-07-21T23:59:59.999Z" in urls[0]
+    # The UTC day 20 July holds the start of the Amsterdam day 21 July.
+    assert result.all_in_prices["2026-07-20"] == 21.0
+    assert "startDate=2026-07-18T22:00:00.000Z" in urls[0]
+    assert "endDate=2026-07-21T22:00:00.000Z" in urls[0]
     assert mock_fetch.await_args.args[1] is None
 
 
@@ -666,7 +661,6 @@ async def test_daily_tariffs_fill_long_cold_cache_below_api_price_limit(
     auth_mock, commodity, timezone_name
 ):
     local_zone = ZoneInfo(timezone_name)
-    provider_zone = ZoneInfo("Europe/Amsterdam")
     first_day = datetime.date(2026, 1, 1)
     required = frozenset(
         first_day + datetime.timedelta(days=offset) for offset in range(273)
@@ -685,23 +679,13 @@ async def test_daily_tariffs_fill_long_cold_cache_below_api_price_limit(
         assert token is None
         assert f"/tarieven/{commodity}?" in url
         params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-        start = datetime.date.fromisoformat(params["startDate"][0][:10])
-        end = datetime.date.fromisoformat(params["endDate"][0][:10])
-        windows.append((start, end))
-        rows = []
-        for offset in range((end - start).days + 1):
-            day = start + datetime.timedelta(days=offset)
-            timestamp = datetime.datetime.combine(
-                day, datetime.time.min, tzinfo=provider_zone
-            ).isoformat()
-            # The first label is empty; prices after the 200th are also null.
-            values = (
-                {"allInPrijs": 25.0, "marktprijs": -5.0}
-                if 0 < offset <= 200
-                else {"allInPrijs": None, "marktprijs": None}
+        windows.append(
+            tuple(
+                datetime.datetime.fromisoformat(params[key][0].replace("Z", "+00:00"))
+                for key in ("startDate", "endDate")
             )
-            rows.append({"date": timestamp, "values": values})
-        return {"data": rows}
+        )
+        return _emulate_tariff_api(url, all_in_price=25.0, market_price=-5.0)
 
     with (
         patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", local_zone),
@@ -715,7 +699,7 @@ async def test_daily_tariffs_fill_long_cold_cache_below_api_price_limit(
         result = await cache.async_get_daily_tariffs(
             commodity,
             required,
-            lambda missing: coordinator._async_fetch_daily_tariffs(commodity, missing),
+            functools.partial(coordinator.tariffs.async_fetch_daily, commodity),
         )
         warm = await cache.async_get_daily_tariffs(
             commodity,
@@ -729,7 +713,11 @@ async def test_daily_tariffs_fill_long_cold_cache_below_api_price_limit(
     assert set(result.market_prices.values()) == {-5.0}
     assert warm == result
     assert len(windows) == 2
-    assert all((end - start).days + 1 <= 190 for start, end in windows)
+    assert windows[0][1] == windows[1][0]
+    assert all(
+        (end - start) <= datetime.timedelta(days=200, hours=1)
+        for start, end in windows
+    )
 
 
 @pytest.mark.asyncio
@@ -930,14 +918,18 @@ async def test_account_cache_fixed_costs_sum_all_hour_rows(auth_mock):
 
 
 @pytest.mark.asyncio
-async def test_account_cache_fixed_costs_gap_uses_fallback(auth_mock):
-    """Any gap row sends the whole month to the hardcoded constants."""
+async def test_account_cache_fixed_costs_gap_is_unavailable(auth_mock):
+    """Any gap row leaves the fixed costs and the totals unknown, not partial."""
     gap_rows = _hour_rows(10, 0.5)
     gap_rows[4]["hasGap"] = True
     result = await _fixed_cost_result(auth_mock, gap_rows, list(gap_rows))
 
-    assert result["electricity_fixed_cost_source"] == "hardcoded_fallback"
-    assert result["gas_fixed_cost_source"] == "hardcoded_fallback"
+    for commodity in ("electricity", "gas"):
+        assert result[f"{commodity}_fixed_cost_source"] == "unavailable"
+        assert result[f"{commodity}_month_to_date_fixed_cost"] is None
+        assert result[f"{commodity}_month_to_date_total_cost"] is None
+    for legacy_key in ("fixed_cost", "total_cost", "fixed_cost_gas", "total_cost_gas"):
+        assert result[legacy_key] is None
 
 
 @pytest.mark.asyncio
@@ -1230,18 +1222,7 @@ async def test_pricing_reuses_current_day_tariffs_fetched_for_monthly_cost(auth_
         if "electricity/cache" in url:
             return {"data": []}
         if "tarieven/" in url and "interval=HOUR" in url:
-            local_day = (
-                datetime.date(2026, 4, 21)
-                if "endDate=2026-04-22" in url
-                else datetime.date(2026, 4, 20)
-            )
-            return {
-                "data": _complete_amsterdam_hourly_tariffs(
-                    local_day,
-                    all_in_price=20.0,
-                    market_price=10.0,
-                )
-            }
+            return _emulate_tariff_api(url, market_price=10.0)
         return {"data": []}
 
     consumption = ANWBConsumptionCoordinator(
@@ -1295,10 +1276,12 @@ async def test_pricing_reuses_current_day_tariffs_fetched_for_monthly_cost(auth_
         url for url in urls if "tarieven/electricity" in url
     ]
     assert len(electricity_tariff_urls) == 2
-    assert sum("startDate=2026-04-19" in url for url in electricity_tariff_urls) == 1
-    assert sum("startDate=2026-04-20" in url for url in electricity_tariff_urls) == 1
-    assert sum("endDate=2026-04-21" in url for url in electricity_tariff_urls) == 1
-    assert sum("endDate=2026-04-22" in url for url in electricity_tariff_urls) == 1
+    # Consumption fetches today; pricing adds only the window with tomorrow.
+    assert all(
+        "startDate=2026-04-19T22:00:00.000Z" in url for url in electricity_tariff_urls
+    )
+    assert "endDate=2026-04-20T22:00:00.000Z" in electricity_tariff_urls[0]
+    assert "endDate=2026-04-21T22:00:00.000Z" in electricity_tariff_urls[1]
 
 
 @pytest.mark.asyncio
@@ -1352,9 +1335,8 @@ async def test_cold_pricing_skips_tomorrow_before_publication_cutoffs(auth_mock)
 
     tariff_urls = [url for url in urls if "tarieven/" in url]
     assert len(tariff_urls) == 2
-    assert all("startDate=2026-04-19" in url for url in tariff_urls)
-    assert all("endDate=2026-04-21" in url for url in tariff_urls)
-    assert not any("endDate=2026-04-22" in url for url in tariff_urls)
+    assert all("startDate=2026-04-19T22:00:00.000Z" in url for url in tariff_urls)
+    assert all("endDate=2026-04-20T22:00:00.000Z" in url for url in tariff_urls)
     assert len(result["prices_today"]) == 24
     assert len(result["gas_prices_today"]) == 24
 
@@ -1388,21 +1370,20 @@ async def test_pricing_retries_partial_tomorrow_data_and_skips_gas_when_unused(
     async def mock_fetch_side_effect(url, token):
         nonlocal tomorrow_calls
         urls.append(url)
-        if "endDate=2026-04-22" in url:
-            tomorrow_calls += 1
-            rows = _complete_amsterdam_hourly_tariffs(
-                datetime.date(2026, 4, 21),
-                all_in_price=30.0,
-                market_price=15.0,
-            )
-            return {"data": rows if tomorrow_calls > 1 else rows[:1]}
-        return {
-            "data": _complete_amsterdam_hourly_tariffs(
-                datetime.date(2026, 4, 20),
-                all_in_price=20.0,
-                market_price=10.0,
-            )
-        }
+        today_rows = _complete_amsterdam_hourly_tariffs(
+            datetime.date(2026, 4, 20),
+            all_in_price=20.0,
+            market_price=10.0,
+        )
+        if "endDate=2026-04-21T22:00:00.000Z" not in url:
+            return {"data": today_rows}
+        tomorrow_calls += 1
+        rows = _complete_amsterdam_hourly_tariffs(
+            datetime.date(2026, 4, 21),
+            all_in_price=30.0,
+            market_price=15.0,
+        )
+        return {"data": today_rows + (rows if tomorrow_calls > 1 else rows[:1])}
 
     with (
         patch.object(
@@ -1446,9 +1427,9 @@ async def test_pricing_does_not_hide_auth_failure_behind_cached_data(auth_mock):
         coordinator,
         "_async_update_data_internal",
         new_callable=AsyncMock,
-        side_effect=ConfigEntryAuthFailed("reauthentication required"),
+        side_effect=base_coordinator.ConfigEntryAuthFailed("reauthentication required"),
     ):
-        with pytest.raises(ConfigEntryAuthFailed, match="reauthentication required"):
+        with pytest.raises(base_coordinator.ConfigEntryAuthFailed, match="reauthentication required"):
             await coordinator._async_update_data()
 
 
@@ -1607,7 +1588,7 @@ async def test_year_to_date_costs_combine_closed_days_with_current_hours(auth_mo
     assert len(hourly_tariff_urls) == 2
     assert len(daily_tariff_urls) == 2
     assert len(hourly_tariff_urls) + len(daily_tariff_urls) == 4
-    assert all("startDate=2025-12-30T00:00:00.000Z" in url for url in daily_tariff_urls)
+    assert all("startDate=2025-12-30T23:00:00.000Z" in url for url in daily_tariff_urls)
 
 
 @pytest.mark.asyncio
@@ -2130,8 +2111,6 @@ async def test_tariffs_are_requested_only_for_days_with_nonzero_usage(auth_mock)
         if "electricity/cache" in url and "interval=HOUR" in url:
             return {"data": [{"startDate": "2026-04-02T10:00:00.000Z", "usage": 1.0}]}
         if "tarieven/electricity" in url:
-            if "startDate=2026-03-31" in url:
-                raise UpdateFailed("temporary tariff failure")
             if "startDate=2026-04-01" in url:
                 return {
                     "data": [
@@ -2159,13 +2138,13 @@ async def test_tariffs_are_requested_only_for_days_with_nonzero_usage(auth_mock)
     assert result["electricity_import_tariff_coverage"]["matched_intervals"] == 1
     tariff_urls = [url for url in urls if "tarieven/" in url]
     assert len(tariff_urls) == 1
-    assert "startDate=2026-04-01" in tariff_urls[0]
-    assert "endDate=2026-04-03" in tariff_urls[0]
+    assert "startDate=2026-04-01T22:00:00.000Z" in tariff_urls[0]
+    assert "endDate=2026-04-02T22:00:00.000Z" in tariff_urls[0]
 
 
 @pytest.mark.asyncio
-async def test_fixed_fallback_accrues_by_calendar_day_for_zero_usage(auth_mock):
-    """Test standing charges accrue even without current nonzero usage."""
+async def test_fixed_costs_are_unavailable_without_a_provider_figure(auth_mock):
+    """No built-in constant replaces fixed costs the provider does not report."""
     hass = MagicMock()
     coordinator = ANWBConsumptionCoordinator(hass, auth_mock, MagicMock())
     coordinator._kraken_token = "mock_kraken_token"
@@ -2194,18 +2173,13 @@ async def test_fixed_fallback_accrues_by_calendar_day_for_zero_usage(auth_mock):
         mock_fetch.side_effect = mock_fetch_side_effect
         result = await coordinator._async_update_data_internal()
 
-    expected_electricity_fixed = (8.50 + 39.73 - 52.41) * (20 / 30)
-    expected_gas_fixed = (8.50 + 17.50) * (20 / 30)
-
-    assert result["electricity_month_to_date_fixed_cost"] == pytest.approx(
-        expected_electricity_fixed
-    )
-    assert result["electricity_fixed_cost_source"] == "hardcoded_fallback"
     assert result["has_gas"] is True
     assert result["gas_month_to_date"] == 0.0
-    assert result["gas_month_to_date_fixed_cost"] == pytest.approx(expected_gas_fixed)
-    assert result["gas_fixed_cost_source"] == "hardcoded_fallback"
-    assert result["gas_month_to_date_total_cost"] == pytest.approx(expected_gas_fixed)
+    assert result["gas_month_to_date_cost"] == 0.0
+    for commodity in ("electricity", "gas"):
+        assert result[f"{commodity}_month_to_date_fixed_cost"] is None
+        assert result[f"{commodity}_fixed_cost_source"] == "unavailable"
+        assert result[f"{commodity}_month_to_date_total_cost"] is None
 
 
 @pytest.mark.asyncio
@@ -2581,8 +2555,6 @@ async def test_pricing_only_stores_numeric_tariffs(auth_mock):
 
     async def mock_fetch_side_effect(url, token):
         if "tarieven/electricity" in url:
-            if "startDate=2026-06-16" in url:
-                raise UpdateFailed("temporary electricity tariff failure")
             return {
                 "data": [
                     {
@@ -2607,8 +2579,6 @@ async def test_pricing_only_stores_numeric_tariffs(auth_mock):
                 ]
             }
         if "tarieven/gas" in url:
-            if "startDate=2026-06-16" in url:
-                raise UpdateFailed("temporary gas tariff failure")
             return {
                 "data": [
                     {
@@ -2650,6 +2620,94 @@ async def test_pricing_only_stores_numeric_tariffs(auth_mock):
     assert "2026-06-15T09:00:00.000Z" not in result["gas_prices_today"]
     assert result["gas_prices_today"]["2026-06-15T10:00:00.000Z"] == 0.0
     assert result["gas_prices_today"]["2026-06-15T11:00:00.000Z"] == -1.0
+
+
+@pytest.mark.asyncio
+async def test_pricing_keeps_previous_prices_when_the_shared_request_fails(auth_mock):
+    """Today and tomorrow share a request; its failure drops no known price."""
+    coordinator = ANWBPricingCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._kraken_token = "mock_kraken_token"
+    coordinator._account_number = "12345"
+    coordinator._account_address = "Mock Address"
+    known = {"2026-06-15T10:00:00.000Z": 20.0}
+    coordinator.data = {
+        "prices_today": known,
+        "market_prices_today": known,
+        "gas_prices_today": known,
+    }
+    mock_now = datetime.datetime(2026, 6, 15, 12, tzinfo=datetime.timezone.utc)
+
+    with (
+        patch.object(coord_mod.dt_util, "utcnow", return_value=mock_now),
+        patch.object(coord_mod.dt_util, "as_local", side_effect=lambda value: value),
+        patch.object(
+            coordinator,
+            "_async_fetch_data",
+            new_callable=AsyncMock,
+            side_effect=UpdateFailed("temporary tariff failure"),
+        ) as mock_fetch,
+    ):
+        result = await coordinator._async_update_data_internal()
+
+    assert mock_fetch.await_count == 2  # one per commodity
+    assert result["prices_today"] == known
+    assert result["market_prices_today"] == known
+    assert result["gas_prices_today"] == known
+
+
+@pytest.mark.asyncio
+async def test_pricing_drops_yesterday_after_midnight_without_a_fetch(auth_mock):
+    """Complete prices need no request, but yesterday must still disappear."""
+    coordinator = ANWBPricingCoordinator(MagicMock(), auth_mock, MagicMock())
+    coordinator._kraken_token = "mock_kraken_token"
+    coordinator._account_number = "12345"
+    coordinator._account_address = "Mock Address"
+    known = {
+        f"2026-06-{day:02d}T{hour:02d}:00:00.000Z": 20.0
+        for day in (15, 16)
+        for hour in range(24)
+    }
+    coordinator.data = {
+        "prices_today": dict(known),
+        "market_prices_today": dict(known),
+        "gas_prices_today": dict(known),
+    }
+    mock_now = datetime.datetime(2026, 6, 16, 0, 30, tzinfo=datetime.timezone.utc)
+
+    with (
+        patch.object(coord_mod.dt_util, "DEFAULT_TIME_ZONE", datetime.timezone.utc),
+        patch.object(coord_mod.dt_util, "utcnow", return_value=mock_now),
+        patch.object(coord_mod.dt_util, "as_local", side_effect=lambda value: value),
+        patch.object(
+            coordinator, "_async_fetch_data", new_callable=AsyncMock
+        ) as mock_fetch,
+    ):
+        result = await coordinator._async_update_data_internal()
+
+    mock_fetch.assert_not_awaited()
+    today = {key for key in known if key.startswith("2026-06-16")}
+    for key in ("prices_today", "market_prices_today", "gas_prices_today"):
+        assert set(result[key]) == today, key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commodity", ["electricity", "gas"])
+async def test_failed_hourly_tariff_request_falls_back_to_cache(commodity):
+    """Both commodities use cached hours when their request fails."""
+    from custom_components.anwb_energie_account import tariff_loading
+
+    day = datetime.date(2026, 6, 15)
+    cached = tariff_loading.HourlyTariffData({"2026-06-15T10:00:00.000Z": 20.0})
+    cache = MagicMock()
+    cache.async_get_hourly_day = AsyncMock(side_effect=UpdateFailed("boom"))
+    cache.async_get_cached_hourly_day = AsyncMock(return_value=cached)
+
+    result = await tariff_loading._async_load_hourly_day(
+        cache, MagicMock(), commodity, day, reported=set()
+    )
+
+    assert result is cached
+    cache.async_get_cached_hourly_day.assert_awaited_once_with(commodity, day)
 
 
 @pytest.mark.asyncio
@@ -2734,12 +2792,12 @@ async def test_insert_statistics_backfills_gaps_and_updates_later_sums(auth_mock
         recorded[metadata.statistic_id] = statistics
 
     with (
-        patch.object(coord_mod, "get_instance", return_value=recorder),
-        patch.object(coord_mod, "StatisticData", StatisticData),
-        patch.object(coord_mod, "StatisticMetaData", StatisticMetaData),
-        patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+        patch.object(statistics_import, "get_instance", return_value=recorder),
+        patch.object(statistics_import, "StatisticData", StatisticData),
+        patch.object(statistics_import, "StatisticMetaData", StatisticMetaData),
+        patch.object(statistics_import, "StatisticMeanType", SimpleNamespace(NONE="none")),
         patch.object(
-            coord_mod, "async_add_external_statistics", side_effect=add_statistics
+            statistics_import, "async_add_external_statistics", side_effect=add_statistics
         ),
     ):
         await coordinator._insert_statistics(
@@ -2798,12 +2856,12 @@ async def test_cost_statistics_stop_at_tariff_gap_and_backfill(auth_mock):
     recorder.async_add_executor_job = AsyncMock(return_value={})
 
     with (
-        patch.object(coord_mod, "get_instance", return_value=recorder),
-        patch.object(coord_mod, "StatisticData", StatisticData),
-        patch.object(coord_mod, "StatisticMetaData", StatisticMetaData),
-        patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+        patch.object(statistics_import, "get_instance", return_value=recorder),
+        patch.object(statistics_import, "StatisticData", StatisticData),
+        patch.object(statistics_import, "StatisticMetaData", StatisticMetaData),
+        patch.object(statistics_import, "StatisticMeanType", SimpleNamespace(NONE="none")),
         patch.object(
-            coord_mod, "async_add_external_statistics", side_effect=add_statistics
+            statistics_import, "async_add_external_statistics", side_effect=add_statistics
         ),
     ):
         await coordinator._insert_statistics(
@@ -2922,12 +2980,12 @@ async def test_cost_statistics_repair_legacy_zero_tariff_rows(auth_mock):
         recorded[metadata.statistic_id] = statistics
 
     with (
-        patch.object(coord_mod, "get_instance", return_value=recorder),
-        patch.object(coord_mod, "StatisticData", StatisticData),
-        patch.object(coord_mod, "StatisticMetaData", StatisticMetaData),
-        patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+        patch.object(statistics_import, "get_instance", return_value=recorder),
+        patch.object(statistics_import, "StatisticData", StatisticData),
+        patch.object(statistics_import, "StatisticMetaData", StatisticMetaData),
+        patch.object(statistics_import, "StatisticMeanType", SimpleNamespace(NONE="none")),
         patch.object(
-            coord_mod, "async_add_external_statistics", side_effect=add_statistics
+            statistics_import, "async_add_external_statistics", side_effect=add_statistics
         ),
     ):
         await coordinator._insert_statistics(
@@ -3010,7 +3068,7 @@ def test_build_export_price_map_transitions_at_net_metering_cutoff():
         "2027-01-01T00:00:00.000Z": 15.0,
     }
 
-    result = coord_mod._build_export_price_map(all_in, market)
+    result = tariffs.build_export_price_map(all_in, market)
 
     assert result["2026-12-31T22:00:00.000Z"] == 25.0
     assert result["2026-12-31T23:00:00.000Z"] == 12.0
@@ -3030,7 +3088,7 @@ def test_build_daily_export_price_map_transitions_at_net_metering_cutoff():
         "2027-01-02": 15.0,
     }
 
-    result = coord_mod._build_daily_export_price_map(all_in, market)
+    result = tariffs.build_daily_export_price_map(all_in, market)
 
     assert result["2026-12-31"] == 25.0
     assert result["2027-01-01"] == 12.0
@@ -3042,7 +3100,7 @@ def test_build_export_price_map_handles_negative_market_price():
     all_in = {"2027-06-01T12:00:00.000Z": 10.0}
     market = {"2027-06-01T12:00:00.000Z": -5.0}
 
-    result = coord_mod._build_export_price_map(all_in, market)
+    result = tariffs.build_export_price_map(all_in, market)
     assert result["2027-06-01T12:00:00.000Z"] == -5.0
 
 
@@ -3061,11 +3119,11 @@ async def test_insert_statistics_missing_export_market_price_logs_warning(auth_m
     recorder.async_add_executor_job = AsyncMock(return_value={})
 
     with (
-        patch.object(coord_mod, "get_instance", return_value=recorder),
-        patch.object(coord_mod, "StatisticData", MagicMock()),
-        patch.object(coord_mod, "StatisticMetaData", MagicMock()),
-        patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
-        patch.object(coord_mod, "async_add_external_statistics", MagicMock()),
+        patch.object(statistics_import, "get_instance", return_value=recorder),
+        patch.object(statistics_import, "StatisticData", MagicMock()),
+        patch.object(statistics_import, "StatisticMetaData", MagicMock()),
+        patch.object(statistics_import, "StatisticMeanType", SimpleNamespace(NONE="none")),
+        patch.object(statistics_import, "async_add_external_statistics", MagicMock()),
         caplog.at_level(logging.WARNING),
     ):
         await coordinator._insert_statistics(
@@ -3108,12 +3166,12 @@ async def test_insert_statistics_negative_export_market_price(auth_mock):
     recorder.async_add_executor_job = AsyncMock(return_value={})
 
     with (
-        patch.object(coord_mod, "get_instance", return_value=recorder),
-        patch.object(coord_mod, "StatisticData", StatisticData),
-        patch.object(coord_mod, "StatisticMetaData", StatisticMetaData),
-        patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+        patch.object(statistics_import, "get_instance", return_value=recorder),
+        patch.object(statistics_import, "StatisticData", StatisticData),
+        patch.object(statistics_import, "StatisticMetaData", StatisticMetaData),
+        patch.object(statistics_import, "StatisticMeanType", SimpleNamespace(NONE="none")),
         patch.object(
-            coord_mod, "async_add_external_statistics", side_effect=add_statistics
+            statistics_import, "async_add_external_statistics", side_effect=add_statistics
         ),
     ):
         await coordinator._insert_statistics(
@@ -3130,7 +3188,6 @@ async def test_insert_statistics_negative_export_market_price(auth_mock):
 
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
-KrakenDailyCost = coord_mod.KrakenDailyCost
 
 
 def _kraken_days(
@@ -3150,8 +3207,31 @@ def _kraken_days(
     return days
 
 
+def _account_overview_response(url: str) -> dict[str, Any] | None:
+    """Answer the three optional account endpoints like ANWB did."""
+    if url.endswith("/state-of-account"):
+        return {"lastReadingReceivedAt": "2026-04-20T07:40:16.397Z", "errors": []}
+    if url.endswith("/v0/accounts/12345"):
+        return {"maandbedrag": 15, "validFrom": "2025-12-31T23:00:00+00:00"}
+    if "/tussenstand?" in url:
+        return {
+            "tussenstand": {
+                "status": "AVAILABLE",
+                "maandbedrag": {"current": "15.00", "proposed": "15.00"},
+                "annualBill": {
+                    "date": "2026-12-31T23:00:00Z",
+                    "prediction": "99.25",
+                    "remainingBillingMonths": 0,
+                },
+            }
+        }
+    return None
+
+
 def _april_account_cache(url, token, *, import_jan=30.0, export_jan=10.0):
     """Account cache for 20 April 2026: Jan + Apr usage, tail on 20 April."""
+    if (overview := _account_overview_response(url)) is not None:
+        return overview
     if "/cache" in url and "interval=HOUR" in url:
         if "electricity/cache" in url:
             return {
@@ -3246,8 +3326,8 @@ async def _run_april_update(coordinator, kraken_fetch, cache=_april_account_cach
         ),
         patch.object(coordinator, "_async_fetch_data", new_callable=AsyncMock) as fetch,
         patch.object(
-            coordinator,
-            "_async_fetch_kraken_daily_costs",
+            coordinator.kraken_costs,
+            "async_fetch_daily_costs",
             new_callable=AsyncMock,
         ) as kraken,
         patch.object(coordinator, "_insert_statistics", new_callable=AsyncMock),
@@ -3312,7 +3392,8 @@ async def test_kraken_closed_month_usage_mismatch_keeps_calculated_costs(auth_mo
     assert result["electricity_provider_costs_status"] == (
         "closed_month_usage_mismatch"
     )
-    assert result["electricity_fixed_cost_source"] == "hardcoded_fallback"
+    assert result["electricity_fixed_cost_source"] == "unavailable"
+    assert result["electricity_month_to_date_total_cost"] is None
     # Calculated: 3 kWh × €0.20.
     assert result["electricity_import_month_to_date_cost"] == pytest.approx(0.6)
 
@@ -3353,7 +3434,7 @@ async def test_kraken_failure_reuses_last_statistics_of_same_year(auth_mock):
     await _run_april_update(coordinator, _april_kraken())
 
     async def failing(direction, start, end_exclusive):
-        raise coord_mod.KrakenCostError("temporary")
+        raise KrakenCostError("temporary")
 
     result = await _run_april_update(coordinator, failing)
 
@@ -3367,7 +3448,7 @@ async def test_kraken_failure_without_previous_statistics(auth_mock):
     coordinator = _april_coordinator(auth_mock)
 
     async def failing(direction, start, end_exclusive):
-        raise coord_mod.KrakenCostError("unavailable")
+        raise KrakenCostError("unavailable")
 
     result = await _run_april_update(coordinator, failing)
 
@@ -3382,7 +3463,7 @@ class _FakeResponse:
         self.status = status
         self.raise_for_status = MagicMock()
         if status >= 400:
-            self.raise_for_status.side_effect = coord_mod.ClientResponseError(
+            self.raise_for_status.side_effect = ClientResponseError(
                 MagicMock(), (), status=status, message="rejected"
             )
 
@@ -3444,12 +3525,12 @@ async def test_fetch_kraken_daily_costs_follows_pages(auth_mock):
     auth_mock.websession.post = MagicMock(side_effect=responses)
 
     with patch.object(
-        coord_mod,
-        "_configured_time_zone_name",
+        kraken_cost_source,
+        "configured_time_zone_name",
         return_value="Europe/Amsterdam",
     ):
         days = await REAL_FETCH_KRAKEN_DAILY_COSTS(
-            coordinator,
+            coordinator.kraken_costs,
             "GENERATION",
             datetime.date(2026, 4, 1),
             datetime.date(2026, 4, 3),
@@ -3461,7 +3542,7 @@ async def test_fetch_kraken_daily_costs_follows_pages(auth_mock):
     ]
     assert days[0].variable_cost == pytest.approx(0.25)
     first_call, second_call = auth_mock.websession.post.call_args_list
-    assert first_call.args[0] == coord_mod.GRAPHQL_URL
+    assert first_call.args[0] == GRAPHQL_URL
     assert first_call.kwargs["headers"]["Authorization"] == "Bearer mock_kraken_token"
     variables = first_call.kwargs["json"]["variables"]
     assert variables["accountNumber"] == "12345"
@@ -3496,14 +3577,14 @@ async def test_fetch_kraken_daily_costs_limits_pages(auth_mock):
         side_effect=lambda *args, **kwargs: _FakeResponse(endless)
     )
 
-    with pytest.raises(coord_mod.KrakenCostError):
+    with pytest.raises(KrakenCostError):
         await REAL_FETCH_KRAKEN_DAILY_COSTS(
-            coordinator,
+            coordinator.kraken_costs,
             "CONSUMPTION",
             datetime.date(2026, 4, 1),
             datetime.date(2026, 4, 3),
         )
-    assert auth_mock.websession.post.call_count == coord_mod.KRAKEN_MAX_PAGES
+    assert auth_mock.websession.post.call_count == KRAKEN_MAX_PAGES
 
 
 @pytest.mark.asyncio
@@ -3515,7 +3596,7 @@ async def test_failed_market_retry_keeps_cached_all_in_costs(auth_mock, caplog):
         None, "Europe/Amsterdam", clock=lambda: clock.value
     )
     local_day = datetime.date(2026, 4, 1)
-    partial = coord_mod._hourly_tariff_data(
+    partial = tariffs.hourly_tariff_data(
         _complete_amsterdam_hourly_tariffs(local_day, all_in_price=20.0)
     )
     await cache.async_get_hourly_day(
@@ -3534,7 +3615,7 @@ async def test_failed_market_retry_keeps_cached_all_in_costs(auth_mock, caplog):
 
     result = await _run_april_update(
         coordinator,
-        AsyncMock(side_effect=coord_mod.KrakenCostError("not available")),
+        AsyncMock(side_effect=KrakenCostError("not available")),
         cache=fetch,
     )
 
@@ -3634,11 +3715,11 @@ async def test_kraken_graphql_http_401_refreshes_token_and_retries(auth_mock):
             side_effect=lambda value: value.astimezone(AMSTERDAM),
         ),
         patch.object(
-            coord_mod, "_configured_time_zone_name", return_value="Europe/Amsterdam"
+            kraken_cost_source, "configured_time_zone_name", return_value="Europe/Amsterdam"
         ),
         patch.object(
-            ANWBConsumptionCoordinator,
-            "_async_fetch_kraken_daily_costs",
+            KrakenCostSource,
+            "async_fetch_daily_costs",
             REAL_FETCH_KRAKEN_DAILY_COSTS,
         ),
         patch.object(coordinator, "_async_fetch_data", new_callable=AsyncMock) as fetch,
@@ -3752,11 +3833,11 @@ async def test_kraken_graphql_auth_payload_refreshes_token_and_retries(auth_mock
             side_effect=lambda value: value.astimezone(AMSTERDAM),
         ),
         patch.object(
-            coord_mod, "_configured_time_zone_name", return_value="Europe/Amsterdam"
+            kraken_cost_source, "configured_time_zone_name", return_value="Europe/Amsterdam"
         ),
         patch.object(
-            ANWBConsumptionCoordinator,
-            "_async_fetch_kraken_daily_costs",
+            KrakenCostSource,
+            "async_fetch_daily_costs",
             REAL_FETCH_KRAKEN_DAILY_COSTS,
         ),
         patch.object(coordinator, "_async_fetch_data", new_callable=AsyncMock) as fetch,
@@ -3776,7 +3857,7 @@ async def test_kraken_token_exchange_auth_failed_propagates_config_entry_auth_fa
     coordinator = _april_coordinator(auth_mock)
     coordinator._kraken_token = "stale_token"
     coordinator._async_get_kraken_token = AsyncMock(
-        side_effect=coord_mod.ConfigEntryAuthFailed("Failed to get kraken token")
+        side_effect=base_coordinator.ConfigEntryAuthFailed("Failed to get kraken token")
     )
 
     def _graphql_server(url, *, json=None, headers=None):
@@ -3796,18 +3877,18 @@ async def test_kraken_token_exchange_auth_failed_propagates_config_entry_auth_fa
             side_effect=lambda value: value.astimezone(AMSTERDAM),
         ),
         patch.object(
-            coord_mod, "_configured_time_zone_name", return_value="Europe/Amsterdam"
+            kraken_cost_source, "configured_time_zone_name", return_value="Europe/Amsterdam"
         ),
         patch.object(
-            ANWBConsumptionCoordinator,
-            "_async_fetch_kraken_daily_costs",
+            KrakenCostSource,
+            "async_fetch_daily_costs",
             REAL_FETCH_KRAKEN_DAILY_COSTS,
         ),
         patch.object(coordinator, "_async_fetch_data", new_callable=AsyncMock) as fetch,
         patch.object(coordinator, "_insert_statistics", new_callable=AsyncMock),
     ):
         fetch.side_effect = _april_account_cache
-        with pytest.raises(coord_mod.ConfigEntryAuthFailed, match="Failed to get kraken token"):
+        with pytest.raises(base_coordinator.ConfigEntryAuthFailed, match="Failed to get kraken token"):
             await coordinator._async_update_data()
 
 
@@ -3824,7 +3905,7 @@ class _FakeRecorder:
         self.writes = {}
 
     async def async_add_executor_job(self, func, hass, *args):
-        if func is coord_mod.statistics_during_period:
+        if func is statistics_import.statistics_during_period:
             start, end, statistic_ids = args[0], args[1], args[2]
             return {
                 statistic_id: [
@@ -3835,7 +3916,7 @@ class _FakeRecorder:
                 for statistic_id in statistic_ids
                 if self.rows.get(statistic_id)
             }
-        assert func is coord_mod.get_last_statistics
+        assert func is statistics_import.get_last_statistics
         stored = self.rows.get(args[1], {})
         if not stored:
             return {}
@@ -3852,12 +3933,12 @@ class _FakeRecorder:
         """Run one statistics import and return only what this run wrote."""
         self.writes = {}
         with (
-            patch.object(coord_mod, "get_instance", return_value=self),
-            patch.object(coord_mod, "StatisticData", _StatisticData),
-            patch.object(coord_mod, "StatisticMetaData", _StatisticData),
-            patch.object(coord_mod, "StatisticMeanType", SimpleNamespace(NONE="none")),
+            patch.object(statistics_import, "get_instance", return_value=self),
+            patch.object(statistics_import, "StatisticData", _StatisticData),
+            patch.object(statistics_import, "StatisticMetaData", _StatisticData),
+            patch.object(statistics_import, "StatisticMeanType", SimpleNamespace(NONE="none")),
             patch.object(
-                coord_mod, "async_add_external_statistics", side_effect=self.add_statistics
+                statistics_import, "async_add_external_statistics", side_effect=self.add_statistics
             ),
         ):
             await coordinator._insert_statistics(
@@ -4103,17 +4184,17 @@ def test_statistics_query_starts_seven_local_days_before_month():
     amsterdam = ZoneInfo("Europe/Amsterdam")
 
     assert (
-        coord_mod._statistics_query_start(datetime.datetime(2026, 12, 4, 10, tzinfo=amsterdam))
+        time_utils.statistics_query_start(datetime.datetime(2026, 12, 4, 10, tzinfo=amsterdam))
         == "2026-11-23T23:00:00.000Z"
     )
     # April starts in summer time, the query start is still in winter time.
     assert (
-        coord_mod._statistics_query_start(datetime.datetime(2027, 4, 2, 10, tzinfo=amsterdam))
+        time_utils.statistics_query_start(datetime.datetime(2027, 4, 2, 10, tzinfo=amsterdam))
         == "2027-03-24T23:00:00.000Z"
     )
     # Sensors must not depend on a query that starts before 1 January.
     assert (
-        coord_mod._statistics_query_start(datetime.datetime(2027, 1, 1, 0, 30, tzinfo=amsterdam))
+        time_utils.statistics_query_start(datetime.datetime(2027, 1, 1, 0, 30, tzinfo=amsterdam))
         == "2026-12-31T23:00:00.000Z"
     )
 
@@ -4122,7 +4203,7 @@ def test_prior_year_tail_boundaries_only_early_in_january():
     """December rows are requested separately, with the prior contract year."""
     amsterdam = ZoneInfo("Europe/Amsterdam")
 
-    assert coord_mod._prior_year_tail_boundaries(
+    assert time_utils.prior_year_tail_boundaries(
         datetime.datetime(2027, 1, 7, 23, tzinfo=amsterdam)
     ) == (
         "2026-12-24T23:00:00.000Z",
@@ -4130,11 +4211,11 @@ def test_prior_year_tail_boundaries_only_early_in_january():
         "2025-12-31T23:00:00.000Z",
     )
     assert (
-        coord_mod._prior_year_tail_boundaries(datetime.datetime(2027, 1, 8, tzinfo=amsterdam))
+        time_utils.prior_year_tail_boundaries(datetime.datetime(2027, 1, 8, tzinfo=amsterdam))
         is None
     )
     assert (
-        coord_mod._prior_year_tail_boundaries(datetime.datetime(2026, 12, 1, tzinfo=amsterdam))
+        time_utils.prior_year_tail_boundaries(datetime.datetime(2026, 12, 1, tzinfo=amsterdam))
         is None
     )
 
@@ -4146,7 +4227,7 @@ def test_split_rows_at_keeps_unparseable_rows_in_current_month():
     first_row = {"startDate": "2026-11-30T23:00:00.000Z", "usage": 2.0}
     broken_row = {"usage": 3.0}
 
-    assert coord_mod._split_rows_at([tail_row, first_row, broken_row], boundary) == (
+    assert time_utils.split_rows_at([tail_row, first_row, broken_row], boundary) == (
         [tail_row],
         [first_row, broken_row],
     )
@@ -4170,11 +4251,17 @@ async def test_prior_year_tail_is_isolated_from_sensor_queries(auth_mock, decemb
 
     now = datetime.datetime(2027, 1, 2, 10, tzinfo=ZoneInfo("Europe/Amsterdam"))
     with patch.object(coordinator, "_async_fetch_data", side_effect=fetch):
-        tail = await coordinator._async_fetch_prior_year_tail(
-            now, has_gas=False, month_start=_utc(2026, 12, 31, 23)
+        tail = await async_fetch_prior_year_tail(
+            coordinator.account_cache,
+            now,
+            has_gas=False,
+            month_start=_utc(2026, 12, 31, 23),
         )
-        later = await coordinator._async_fetch_prior_year_tail(
-            now.replace(month=2), has_gas=False, month_start=_utc(2027, 1, 31, 23)
+        later = await async_fetch_prior_year_tail(
+            coordinator.account_cache,
+            now.replace(month=2),
+            has_gas=False,
+            month_start=_utc(2027, 1, 31, 23),
         )
 
     assert len(urls) == 2
@@ -4186,3 +4273,158 @@ async def test_prior_year_tail_is_isolated_from_sensor_queries(auth_mock, decemb
     expected = [] if december_fails else [december_row]
     assert tail == {"electricity": expected, "production": expected, "gas": []}
     assert later == {"electricity": [], "production": [], "gas": []}
+
+
+_OVERVIEW_WARNING = "Optional account details unavailable"
+
+
+def _overview_failing(*fragments: str, error: Exception):
+    """April account cache in which URLs ending in a fragment raise ``error``."""
+
+    def fetch(url, token):
+        if url.split("?")[0].endswith(fragments):
+            raise error
+        return _april_account_cache(url, token)
+
+    return fetch
+
+
+@pytest.mark.asyncio
+async def test_account_overview_is_part_of_the_consumption_data(auth_mock):
+    """The optional account details appear under their sensor keys."""
+    coordinator = _april_coordinator(auth_mock)
+
+    result = await _run_april_update(coordinator, _april_kraken())
+
+    assert result["last_meter_reading_received"] == datetime.datetime(
+        2026, 4, 20, 7, 40, 16, 397000, tzinfo=datetime.timezone.utc
+    )
+    assert result["predicted_annual_settlement"] == 99.25
+    assert result["settlement_status"] == "AVAILABLE"
+    assert result["monthly_instalment"] == 15.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [UpdateFailed("boom"), TimeoutError(), ValueError("not JSON")],
+    ids=["http", "timeout", "malformed"],
+)
+async def test_account_overview_failure_never_fails_the_refresh(
+    auth_mock, caplog, error
+):
+    """A failing endpoint keeps earlier values and warns once, without the URL."""
+    coordinator = _april_coordinator(auth_mock)
+    fetch = _overview_failing("/state-of-account", "/tussenstand", error=error)
+
+    first = await _run_april_update(coordinator, _april_kraken(), cache=fetch)
+    coordinator.data = {
+        **first,
+        "last_meter_reading_received": "earlier reading",
+        "predicted_annual_settlement": 12.0,
+        "settlement_date": datetime.datetime(
+            2026, 12, 31, 23, tzinfo=datetime.timezone.utc
+        ),
+    }
+    second = await _run_april_update(coordinator, _april_kraken(), cache=fetch)
+
+    assert first["electricity_import_month_to_date_cost"] is not None
+    assert first["last_meter_reading_received"] is None
+    assert first["predicted_annual_settlement"] is None
+    assert second["last_meter_reading_received"] == "earlier reading"
+    assert second["predicted_annual_settlement"] == 12.0
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if _OVERVIEW_WARNING in record.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert not any("12345" in warning for warning in warnings)
+
+
+async def _run_april_refresh(coordinator, cache):
+    """Run the full update, including the token retry, on 20 April 2026."""
+    mock_now = datetime.datetime(2026, 4, 20, 12, tzinfo=datetime.timezone.utc)
+    with (
+        patch.object(coord_mod.dt_util, "utcnow", return_value=mock_now),
+        patch.object(
+            coord_mod.dt_util,
+            "as_local",
+            side_effect=lambda value: value.astimezone(AMSTERDAM),
+        ),
+        patch.object(coordinator, "_async_fetch_data", side_effect=cache),
+        patch.object(coordinator, "_insert_statistics", new_callable=AsyncMock),
+    ):
+        return await coordinator._async_update_data()
+
+
+@pytest.mark.asyncio
+async def test_account_overview_refused_endpoints_are_ordinary_failures(
+    auth_mock, caplog
+):
+    """A refused optional endpoint neither refreshes the token nor fails."""
+    coordinator = _april_coordinator(auth_mock)
+    coordinator._async_get_kraken_token = AsyncMock(return_value="fresh_token")
+    fetch = _overview_failing(
+        "/state-of-account",
+        "/tussenstand",
+        error=coord_mod.KrakenTokenExpired("refused"),
+    )
+
+    first = await _run_april_refresh(coordinator, fetch)
+    later = await _run_april_refresh(coordinator, fetch)
+
+    assert coordinator._async_get_kraken_token.await_count == 0
+    for result in (first, later):
+        assert result["electricity_import_month_to_date_cost"] is not None
+        assert result["last_meter_reading_received"] is None
+        assert result["predicted_annual_settlement"] is None
+    assert caplog.text.count("state-of-account: access refused") == 1
+    assert caplog.text.count("tussenstand: access refused") == 1
+
+
+@pytest.mark.asyncio
+async def test_account_overview_refusal_with_token_service_down(auth_mock):
+    """The main refresh succeeds even when no new token could be fetched."""
+    coordinator = _april_coordinator(auth_mock)
+    coordinator._async_get_kraken_token = AsyncMock(
+        side_effect=UpdateFailed("token service down")
+    )
+    fetch = _overview_failing(
+        "/state-of-account", error=coord_mod.KrakenTokenExpired("refused")
+    )
+
+    data = await _run_april_refresh(coordinator, fetch)
+
+    coordinator._async_get_kraken_token.assert_not_awaited()
+    assert data["electricity_import_month_to_date_cost"] is not None
+    assert data["last_meter_reading_received"] is None
+    assert data["predicted_annual_settlement"] == 99.25
+
+
+# Methods and attributes of Home Assistant's DataUpdateCoordinator. The tests
+# replace that class with a stand-in, so reusing one of these names for
+# something else only fails in a real installation.
+_HOME_ASSISTANT_COORDINATOR_NAMES = {
+    "_async_refresh",
+    "_async_setup",
+    "_handle_refresh_interval",
+    "_schedule_refresh",
+    "_unschedule_refresh",
+    "async_refresh",
+    "async_request_refresh",
+    "async_set_updated_data",
+    "async_shutdown",
+}
+
+
+@pytest.mark.parametrize(
+    "coordinator_class",
+    [
+        base_coordinator.ANWBBaseCoordinator,
+        coord_mod.ANWBConsumptionCoordinator,
+        coord_mod.ANWBPricingCoordinator,
+    ],
+)
+def test_coordinators_do_not_shadow_home_assistant_methods(coordinator_class):
+    assert not _HOME_ASSISTANT_COORDINATOR_NAMES & set(vars(coordinator_class))

@@ -276,7 +276,7 @@ class ANWBEnergieAccountSensor(CoordinatorEntity[ANWBBaseCoordinator], SensorEnt
         self.async_write_ha_state()
 
     @property
-    def native_value(self) -> float | None:
+    def native_value(self) -> float | datetime | None:
         """Return the state of the sensor."""
         if self.coordinator.data is None:
             return None
@@ -289,8 +289,8 @@ class ANWBEnergieAccountSensor(CoordinatorEntity[ANWBBaseCoordinator], SensorEnt
         val = self.coordinator.data.get(data_key)
         if val is None and data_key != desc.key:
             val = self.coordinator.data.get(desc.key)
-        if val is None:
-            return None
+        if val is None or isinstance(val, datetime):
+            return val
         # Adding 0.0 turns a rounded -0.0 into 0.0.
         return round(val, 2) + 0.0
 

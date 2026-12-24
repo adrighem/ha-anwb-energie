@@ -1,27 +1,19 @@
 """Test parsing and combining Kraken daily cost statistics."""
 
-import importlib.util
-import sys
 from datetime import date
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
-_MODULE_PATH = (
-    Path(__file__).parents[1]
-    / "custom_components"
-    / "anwb_energie_account"
-    / "kraken_costs.py"
-)
-_SPEC = importlib.util.spec_from_file_location("kraken_costs_under_test", _MODULE_PATH)
-kraken_costs = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = kraken_costs
-_SPEC.loader.exec_module(kraken_costs)
+from tests.isolated_import import load_integration_module
+
+account_cache = load_integration_module("account_cache")
+kraken_costs = load_integration_module("kraken_costs")
+kraken_graphql = load_integration_module("kraken_graphql")
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
-KrakenCostError = kraken_costs.KrakenCostError
-KrakenDailyCost = kraken_costs.KrakenDailyCost
+KrakenCostError = kraken_graphql.KrakenCostError
+KrakenDailyCost = kraken_graphql.KrakenDailyCost
 
 
 def _node(start_at, value, statistics):
@@ -75,7 +67,7 @@ def test_parse_page_sums_cost_types_in_euro():
         ]
     )
 
-    days, cursor = kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    days, cursor = kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
     assert cursor is None
     assert len(days) == 1
@@ -94,7 +86,7 @@ def test_parse_page_uses_local_date_and_cursor():
         cursor="abc",
     )
 
-    days, cursor = kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    days, cursor = kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
     assert days[0].day == date(2026, 3, 29)
     assert days[0].has_statistics is False
@@ -114,7 +106,7 @@ def test_parse_page_sums_multiple_properties_per_day():
         properties=2,
     )
 
-    days, _ = kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    days, _ = kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
     assert len(days) == 1
     assert days[0].usage == pytest.approx(3.0)
@@ -145,7 +137,7 @@ def test_parse_page_sums_multiple_properties_per_day():
 def test_parse_page_rejects_malformed_responses(payload):
     """Malformed or failed responses raise instead of returning zero costs."""
     with pytest.raises(KrakenCostError):
-        kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+        kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
 
 def test_covered_through_stops_at_gap_and_unpriced_usage():
@@ -269,13 +261,13 @@ def _row(total, **extra):
 def test_sum_account_cache_fixed_costs_sums_all_rows():
     rows = [_row(0.5), _row(0.25), _row(-0.1)]
 
-    assert kraken_costs.sum_account_cache_fixed_costs(rows) == pytest.approx(0.65)
+    assert account_cache.sum_account_cache_fixed_costs(rows) == pytest.approx(0.65)
 
 
 def test_sum_account_cache_fixed_costs_gap_returns_none():
     rows = [_row(0.5), _row(0.5, hasGap=True)]
 
-    assert kraken_costs.sum_account_cache_fixed_costs(rows) is None
+    assert account_cache.sum_account_cache_fixed_costs(rows) is None
 
 
 @pytest.mark.parametrize(
@@ -290,11 +282,11 @@ def test_sum_account_cache_fixed_costs_gap_returns_none():
     ],
 )
 def test_sum_account_cache_fixed_costs_missing_or_invalid_returns_none(bad_row):
-    assert kraken_costs.sum_account_cache_fixed_costs([_row(0.5), bad_row]) is None
+    assert account_cache.sum_account_cache_fixed_costs([_row(0.5), bad_row]) is None
 
 
 def test_sum_account_cache_fixed_costs_empty_returns_none():
-    assert kraken_costs.sum_account_cache_fixed_costs([]) is None
+    assert account_cache.sum_account_cache_fixed_costs([]) is None
 
 
 def _labelled(cents, label):
@@ -323,7 +315,7 @@ def _period(days):
 
 def test_parse_page_splits_generation_lines_by_label():
     """Market value, refund and other buckets add up to the variable total."""
-    days, _ = kraken_costs.parse_daily_costs_page(_generation_page(), AMSTERDAM)
+    days, _ = kraken_graphql.parse_daily_costs_page(_generation_page(), AMSTERDAM)
 
     (day,) = days
     assert day.variable_cost == pytest.approx(-0.85)
@@ -348,7 +340,7 @@ def test_parse_page_keeps_a_positive_generation_market_line():
         ]
     )
 
-    (day,), _ = kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    (day,), _ = kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
     assert day.market_value == pytest.approx(0.12)
     assert day.net_metering_refund == pytest.approx(-0.30)
@@ -357,7 +349,7 @@ def test_parse_page_keeps_a_positive_generation_market_line():
 
 def test_parse_page_without_market_line_makes_market_value_unknown():
     """A day with generation but no market line has no market value."""
-    days, _ = kraken_costs.parse_daily_costs_page(
+    days, _ = kraken_graphql.parse_daily_costs_page(
         _generation_page(market=False), AMSTERDAM
     )
 
@@ -372,7 +364,7 @@ def test_parse_page_day_without_usage_or_lines_has_known_market_value():
     """Without usage or variable lines there is nothing to split."""
     payload = _page([_node("2026-09-15T00:00:00+02:00", "0", [])])
 
-    (day,), _ = kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    (day,), _ = kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
     assert day.market_value == 0.0
     assert day.net_metering_refund == 0.0
@@ -380,7 +372,7 @@ def test_parse_page_day_without_usage_or_lines_has_known_market_value():
 
 def test_parse_page_unlabelled_makes_split_unknown():
     """Legacy responses keep totals but cannot split them."""
-    (day,), _ = kraken_costs.parse_daily_costs_page(
+    (day,), _ = kraken_graphql.parse_daily_costs_page(
         _generation_page(), AMSTERDAM, labelled=False
     )
 
@@ -405,7 +397,7 @@ def test_parse_page_consumption_labels_count_as_other():
         ]
     )
 
-    (day,), _ = kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    (day,), _ = kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
     assert day.market_value is None
     assert day.net_metering_refund == 0.0
@@ -414,11 +406,11 @@ def test_parse_page_consumption_labels_count_as_other():
 
 def test_parse_page_logs_unknown_label_once_per_log(caplog):
     """Unexpected labels are logged by name once per label log."""
-    caplog.set_level("DEBUG", logger=kraken_costs.__name__)
-    first, second = kraken_costs.KrakenLabelLog(), kraken_costs.KrakenLabelLog()
+    caplog.set_level("DEBUG", logger=kraken_graphql.__name__)
+    first, second = kraken_graphql.KrakenLabelLog(), kraken_graphql.KrakenLabelLog()
 
     for label_log in (first, first, second):
-        kraken_costs.parse_daily_costs_page(
+        kraken_graphql.parse_daily_costs_page(
             _generation_page(), AMSTERDAM, label_log=label_log
         )
 
@@ -436,7 +428,7 @@ def test_parse_page_rejects_non_text_label():
     )
 
     with pytest.raises(KrakenCostError):
-        kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+        kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
 
 @pytest.mark.parametrize(
@@ -447,8 +439,8 @@ def test_parse_page_raises_schema_error_on_validation_error(extensions):
     """A query the schema rejects raises the dedicated schema error."""
     payload = {"errors": [{"message": "Cannot query field", "extensions": extensions}]}
 
-    with pytest.raises(kraken_costs.KrakenSchemaError):
-        kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
+    with pytest.raises(kraken_graphql.KrakenSchemaError):
+        kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
 
 
 def test_parse_page_other_graphql_error_is_not_a_schema_error():
@@ -456,8 +448,8 @@ def test_parse_page_other_graphql_error_is_not_a_schema_error():
     payload = {"errors": [{"message": "Too many requests"}]}
 
     with pytest.raises(KrakenCostError) as raised:
-        kraken_costs.parse_daily_costs_page(payload, AMSTERDAM)
-    assert not isinstance(raised.value, kraken_costs.KrakenSchemaError)
+        kraken_graphql.parse_daily_costs_page(payload, AMSTERDAM)
+    assert not isinstance(raised.value, kraken_graphql.KrakenSchemaError)
 
 
 def test_summarize_sums_generation_buckets():
@@ -488,8 +480,8 @@ def test_summarize_sums_generation_buckets():
 
 def test_daily_costs_queries_select_label_only_in_labelled_query():
     """Kraken rejects ``unit``; only the labelled query selects ``label``."""
-    statistics = kraken_costs.DAILY_COSTS_QUERY.split("statistics {", 1)[1]
-    legacy = kraken_costs.LEGACY_DAILY_COSTS_QUERY.split("statistics {", 1)[1]
+    statistics = kraken_graphql.DAILY_COSTS_QUERY.split("statistics {", 1)[1]
+    legacy = kraken_graphql.LEGACY_DAILY_COSTS_QUERY.split("statistics {", 1)[1]
     assert "label" in statistics
     assert "value" not in statistics
     assert "unit" not in statistics

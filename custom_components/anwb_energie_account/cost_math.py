@@ -7,14 +7,14 @@ from collections.abc import Callable
 from datetime import date
 from typing import Any
 
+from .tariff_data import finite_number
 from .tariffs import (
-    _closed_prior_month_data,
-    _local_date_key,
-    _numeric_tariff_value,
+    closed_prior_month_data,
+    local_date_key,
 )
 from .time_utils import (
-    _local_date_for_api_datetime,
-    _normalize_api_datetime_key,
+    local_date_for_api_datetime,
+    normalize_api_datetime_key,
 )
 
 # DAY and MONTH cache aggregates may round independently. Differences up to one
@@ -23,10 +23,20 @@ _USAGE_RECONCILIATION_ABS_TOLERANCE = 1e-3
 _USAGE_RECONCILIATION_REL_TOLERANCE = 1e-6
 
 
-def _usage_and_variable_cost(
+def usage_matches(first: float, second: float) -> bool:
+    """Return whether two usage totals are equal within rounding tolerance."""
+    return math.isclose(
+        first,
+        second,
+        rel_tol=_USAGE_RECONCILIATION_REL_TOLERANCE,
+        abs_tol=_USAGE_RECONCILIATION_ABS_TOLERANCE,
+    )
+
+
+def usage_and_variable_cost(
     data_list: list[dict[str, Any]],
     price_map: dict[str, float],
-    interval_key: Callable[[str | None], str | None] = _normalize_api_datetime_key,
+    interval_key: Callable[[str | None], str | None] = normalize_api_datetime_key,
 ) -> tuple[float, float | None, dict[str, Any]]:
     """Calculate usage and cost, requiring a tariff for every used interval."""
     usage_total = 0.0
@@ -46,7 +56,7 @@ def _usage_and_variable_cost(
         required_intervals += 1
         timestamp = interval_key(data.get("startDate"))
         price_cents = (
-            _numeric_tariff_value(price_map.get(timestamp)) if timestamp is not None else None
+            finite_number(price_map.get(timestamp)) if timestamp is not None else None
         )
         if price_cents is None:
             missing_intervals_count += 1
@@ -69,7 +79,7 @@ def _usage_and_variable_cost(
     return usage_total, float(variable_cost) if complete else None, coverage
 
 
-def _reconcile_current_month_variable_cost(
+def reconcile_current_month_variable_cost(
     hourly_usage: float,
     variable_cost: float | None,
     coverage: dict[str, Any],
@@ -80,21 +90,16 @@ def _reconcile_current_month_variable_cost(
     authoritative_rows = [
         data
         for data in monthly_data
-        if _local_date_for_api_datetime(data.get("startDate")) == current_month_start
+        if local_date_for_api_datetime(data.get("startDate")) == current_month_start
     ]
     if not authoritative_rows:
         return variable_cost, coverage
 
     authoritative_usage = sum(data.get("usage", 0.0) for data in authoritative_rows)
-    if math.isclose(
-        hourly_usage,
-        authoritative_usage,
-        rel_tol=_USAGE_RECONCILIATION_REL_TOLERANCE,
-        abs_tol=_USAGE_RECONCILIATION_ABS_TOLERANCE,
-    ):
+    if usage_matches(hourly_usage, authoritative_usage):
         return variable_cost, coverage
 
-    return None, _unavailable_tariff_coverage(
+    return None, unavailable_tariff_coverage(
         "current_month_usage_incomplete",
         coverage,
     )
@@ -105,10 +110,10 @@ def _daily_usage_and_variable_cost(
     price_map: dict[str, float],
 ) -> tuple[float, float | None, dict[str, Any]]:
     """Calculate daily usage cost by matching Home Assistant local dates."""
-    return _usage_and_variable_cost(data_list, price_map, _local_date_key)
+    return usage_and_variable_cost(data_list, price_map, local_date_key)
 
 
-def _combine_tariff_coverage(
+def combine_tariff_coverage(
     *coverages: dict[str, Any],
 ) -> dict[str, Any]:
     """Combine coverage for closed-month daily and current-month hourly data."""
@@ -141,7 +146,7 @@ def _combine_tariff_coverage(
     return combined
 
 
-def _unavailable_tariff_coverage(
+def unavailable_tariff_coverage(
     reason: str,
     coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -160,7 +165,7 @@ def _unavailable_tariff_coverage(
     return unavailable
 
 
-def _year_to_date_variable_cost(
+def year_to_date_variable_cost(
     authoritative_month_data: list[dict[str, Any]],
     daily_data: list[dict[str, Any]],
     current_month_cost: float | None,
@@ -177,15 +182,15 @@ def _year_to_date_variable_cost(
         return current_month_cost, current_month_coverage
 
     if not authoritative_fetch_succeeded:
-        return None, _unavailable_tariff_coverage("year_to_date_usage_unavailable")
+        return None, unavailable_tariff_coverage("year_to_date_usage_unavailable")
     if not daily_fetch_succeeded:
-        return None, _unavailable_tariff_coverage("daily_usage_unavailable")
+        return None, unavailable_tariff_coverage("daily_usage_unavailable")
 
-    closed_authoritative_data = _closed_prior_month_data(
+    closed_authoritative_data = closed_prior_month_data(
         authoritative_month_data,
         current_month_start,
     )
-    closed_daily_data = _closed_prior_month_data(
+    closed_daily_data = closed_prior_month_data(
         daily_data,
         current_month_start,
     )
@@ -197,14 +202,9 @@ def _year_to_date_variable_cost(
         closed_cost,
         closed_coverage,
     ) = _daily_usage_and_variable_cost(closed_daily_data, daily_price_map)
-    if not math.isclose(
-        authoritative_usage,
-        daily_usage,
-        rel_tol=_USAGE_RECONCILIATION_REL_TOLERANCE,
-        abs_tol=_USAGE_RECONCILIATION_ABS_TOLERANCE,
-    ):
+    if not usage_matches(authoritative_usage, daily_usage):
         closed_cost = None
-        closed_coverage = _unavailable_tariff_coverage(
+        closed_coverage = unavailable_tariff_coverage(
             "daily_usage_incomplete",
             closed_coverage,
         )
@@ -214,12 +214,12 @@ def _year_to_date_variable_cost(
         and closed_coverage["required_intervals"] > 0
     ):
         closed_cost = None
-        closed_coverage = _unavailable_tariff_coverage(
+        closed_coverage = unavailable_tariff_coverage(
             "daily_tariff_unavailable",
             closed_coverage,
         )
 
-    coverage = _combine_tariff_coverage(
+    coverage = combine_tariff_coverage(
         closed_coverage,
         current_month_coverage,
     )
