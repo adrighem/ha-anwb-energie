@@ -84,7 +84,8 @@ async def _async_oauth_error(resp: aiohttp.ClientResponse) -> str:
     except (aiohttp.ClientError, ValueError):
         return "unreadable"
     error = body.get("error") if isinstance(body, dict) else None
-    return error if error in _OAUTH_ERRORS else "other"
+    # Hand back our own constant, never a value taken from the response.
+    return next((known for known in _OAUTH_ERRORS if known == error), "other")
 
 
 def _exchange_error(err: Exception) -> str:
