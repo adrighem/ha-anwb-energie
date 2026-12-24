@@ -384,8 +384,9 @@ were re-probed the same day, see the next section.
 - OneWelcome issuer: `https://login.anwb.nl/oauth`, client `energie-client`,
   redirect scheme `nl.anwb.energy`, path `authorizationredirect`. Its public
   discovery document lists `/oauth/v1/authorize` and `/oauth/v1/token`.
-- The integration uses the Akamai login (`login.anwb.nl/<tenant>/login`),
-  whose discovery document still answered on 2026-12-24.
+- Until this test the integration only used the Akamai login
+  (`login.anwb.nl/<tenant>/login`), whose discovery document still answered
+  on 2026-12-24.
 - The app posts a JSON body to `/v1/auth/kraken-token` with `appVersion`,
   `appFingerprint`, `appBuildNumber`, `appLaunchSource`, `platform` and
   `authProvider` (`akamai` or `onewelcome`). The integration sends no body.
@@ -410,9 +411,29 @@ were re-probed the same day, see the next section.
       (`unauthorized_client`).
 - Not verified: whether Akamai tokens keep working for a migrated customer,
   when the rollout ends, and how long a OneWelcome refresh token lives.
-- Design implication: OneWelcome works as a fallback login for the
-  integration, at the cost of a developer-tools step for the user. The
-  Akamai login stays the default while it works.
+- Refreshing the waiting page (`/token-url`) is not a reliable way to see the
+  redirect again: it worked once with the probe script and failed in the
+  Home Assistant test of 2026-12-24. The developer tools have to be open
+  before the login starts, in the same tab.
+- The OneWelcome authorization code is short-lived: in the Home Assistant
+  test of 2026-12-24 a code pasted after a pause got HTTP 400 from the token
+  endpoint (also on a second try with the same code), while a code submitted
+  about 24 seconds at most after the login was accepted. The exact lifetime
+  is not measured.
+- `/v1/auth/kraken-token` answered 401 or 403 to a OneWelcome access token
+  used within about a second after it was issued (twice, 2026-12-24); the
+  same token was accepted a few minutes later. How long the refusal lasts is
+  not measured. The integration retries after 2, 5, 10, 20 and 30 seconds before it
+  asks for a new login.
+- Design decision: the setup and reauthentication flow offers OneWelcome as
+  the main login, because it already works for accounts that are not migrated
+  and is the login that stays. The Akamai link is offered next to it while it
+  lasts. Both links carry the same `state` and PKCE challenge; the pasted
+  address decides which token endpoint gets the code. The config entry stores
+  the provider (`login_provider`), because a refresh token only works at the
+  login that issued it. Entries without that key are Akamai entries.
+- OneWelcome is called without `prompt`; only the request without it was
+  tested.
 
 ### Endpoints seen in the app
 

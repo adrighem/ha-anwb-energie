@@ -4,29 +4,22 @@ from __future__ import annotations
 
 import time
 
-from homeassistant.components.application_credentials import (
-    ClientCredential,
-    async_import_client_credential,
-)
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import aiohttp_client
-from homeassistant.helpers.config_entry_oauth2_flow import (
-    ImplementationUnavailableError,
-    OAuth2Session,
-    async_get_config_entry_implementation,
-)
+from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 from homeassistant.helpers.storage import Store
 
 from . import api
-from .const import CLIENT_ID, DOMAIN
+from .const import DOMAIN
 from .coordinator import (
     ANWBConsumptionCoordinator,
     ANWBEnergieAccountConfigEntry,
     ANWBEnergieAccountData,
     ANWBPricingCoordinator,
 )
+from .login_providers import login_provider_for_entry
+from .oauth import ANWBEnergieAccountImplementation
 from .tariff_cache import TariffCache
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
@@ -79,19 +72,11 @@ async def async_setup_entry(
             entry, data={**entry.data, "token": new_token}
         )
 
-    await async_import_client_credential(
-        hass,
-        DOMAIN,
-        ClientCredential(CLIENT_ID, "", name="ANWB Energie Account"),
+    # The entry records which ANWB login issued its tokens; refreshing them
+    # only works against that same login.
+    implementation = ANWBEnergieAccountImplementation(
+        hass, DOMAIN, login_provider_for_entry(entry.data)
     )
-
-    try:
-        implementation = await async_get_config_entry_implementation(hass, entry)
-    except ImplementationUnavailableError as err:
-        raise ConfigEntryNotReady(
-            "OAuth2 implementation temporarily unavailable, will retry"
-        ) from err
-
     session = OAuth2Session(hass, entry, implementation)
 
     auth = api.AsyncConfigEntryAuth(

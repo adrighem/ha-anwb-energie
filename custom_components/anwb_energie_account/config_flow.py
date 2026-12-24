@@ -8,26 +8,26 @@ import logging
 import os
 import secrets
 import time
-import urllib.parse
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
-from homeassistant.components.application_credentials import (
-    ClientCredential,
-    async_import_client_credential,
-)
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CLIENT_ID, DOMAIN, OAUTH2_AUTHORIZE, OAUTH2_SCOPES, OAUTH2_TOKEN
+from .const import DOMAIN
+from .login_callback import (
+    AuthorizationCode,
+    authorization_code_from_paste,
+    is_login_page_address,
+)
+from .login_providers import AKAMAI, CONF_LOGIN_PROVIDER, ONEWELCOME
 
 _LOGGER = logging.getLogger(__name__)
 
-OAUTH2_REDIRECT_URI = (
-    "https://login.anwb.nl/"
-    "49acae90-1d8b-46a5-943a-33da44624219/login/callback"
-)
-_EXPECTED_CALLBACK = urllib.parse.urlsplit(OAUTH2_REDIRECT_URI)
+CONF_PASTED_ADDRESS = "auth_code_url"
+STEP_COPY_ADDRESS = "copy_address"
+_TOKEN_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
 def generate_pkce() -> tuple[str, str]:
@@ -41,141 +41,188 @@ def generate_pkce() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _effective_port(url: urllib.parse.SplitResult) -> int | None:
-    """Return the explicit or default port for a URL."""
-    if url.port is not None:
-        return url.port
-    return {"http": 80, "https": 443}.get(url.scheme)
+def _validated_tokens(token_data: Any) -> dict[str, Any]:
+    """Return a token response Home Assistant can keep refreshing.
+
+    Without a refresh token or a lifetime the entry would break at its first
+    refresh instead of at login, so such a response is refused here.
+    """
+    if not isinstance(token_data, dict):
+        raise ValueError("Token response is not an object")
+    for key in ("access_token", "refresh_token"):
+        if not isinstance(token_data.get(key), str) or not token_data[key]:
+            raise ValueError(f"Token response holds no {key}")
+    try:
+        expires_in = int(token_data["expires_in"])
+    except (KeyError, TypeError, ValueError) as err:
+        raise ValueError("Token response holds no usable expires_in") from err
+    return {
+        **token_data,
+        "expires_in": expires_in,
+        "expires_at": time.time() + expires_in,
+    }
 
 
-def _authorization_code_from_callback(
-    callback_url: str, expected_state: str | None
-) -> str | None:
-    """Validate an OAuth callback and return its authorization code."""
-    if expected_state is None:
-        return None
+# Error codes of RFC 6749 section 5.2. Only these are logged: free text from
+# the login service could repeat part of the login transaction.
+_TOKEN_ERRORS = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    }
+)
 
-    callback = urllib.parse.urlsplit(callback_url)
-    if (
-        callback.scheme != _EXPECTED_CALLBACK.scheme
-        or callback.hostname != _EXPECTED_CALLBACK.hostname
-        or callback.username is not None
-        or callback.password is not None
-        or _effective_port(callback) != _effective_port(_EXPECTED_CALLBACK)
-        or callback.path != _EXPECTED_CALLBACK.path
-    ):
-        return None
 
-    query = urllib.parse.parse_qs(callback.query, keep_blank_values=True)
-    codes = query.get("code", [])
-    states = query.get("state", [])
-    if (
-        len(codes) != 1
-        or not codes[0]
-        or len(states) != 1
-        or not secrets.compare_digest(states[0], expected_state)
-    ):
-        return None
+async def _async_refusal_reason(resp: aiohttp.ClientResponse) -> str:
+    """Return the standard OAuth error code of a refused token request."""
+    try:
+        body = await resp.json(content_type=None)
+    except (aiohttp.ClientError, ValueError):
+        return "unreadable"
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if error in _TOKEN_ERRORS else "other"
 
-    return codes[0]
+
+def _exchange_error(err: Exception) -> str:
+    """Return the form error for a failed code exchange.
+
+    A 4xx answer or an unusable token response means the code was refused;
+    anything else means ANWB could not be reached properly.
+    """
+    if isinstance(err, aiohttp.ClientResponseError):
+        return "token_exchange_failed" if 400 <= err.status < 500 else "cannot_connect"
+    if isinstance(err, ValueError):
+        return "token_exchange_failed"
+    return "cannot_connect"
 
 
 class ANWBConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Config flow to handle ANWB Energie Account authentication manually."""
+    """Config flow that logs in through a pasted login callback address.
+
+    ANWB only redirects to addresses Home Assistant cannot receive, so the
+    user copies the callback from the browser. One login request serves both
+    providers: the pasted address tells which one handled the login.
+    """
 
     VERSION = 1
 
     def __init__(self) -> None:
         """Initialize."""
-        self.code_verifier: str | None = None
-        self.auth_url: str | None = None
+        self._code_verifier: str | None = None
         self._oauth_state: str | None = None
+        self._login_links: dict[str, str] = {}
         self._reauth_entry: ConfigEntry | None = None
 
     def _prepare_authorization(self) -> None:
         """Prepare a PKCE authorization request for this flow."""
-        self.code_verifier, challenge = generate_pkce()
+        self._code_verifier, challenge = generate_pkce()
         self._oauth_state = secrets.token_urlsafe(32)
-        params = {
-            "client_id": CLIENT_ID,
-            "redirect_uri": OAUTH2_REDIRECT_URI,
-            "response_type": "code",
-            "scope": " ".join(OAUTH2_SCOPES),
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "prompt": "login",
-            "state": self._oauth_state,
+        self._login_links = {
+            "auth_url": ONEWELCOME.authorization_url(self._oauth_state, challenge),
+            "legacy_auth_url": AKAMAI.authorization_url(self._oauth_state, challenge),
         }
-        self.auth_url = f"{OAUTH2_AUTHORIZE}?{urllib.parse.urlencode(params)}"
+
+    async def _async_exchange_code(
+        self, authorization: AuthorizationCode
+    ) -> dict[str, Any]:
+        """Exchange an authorization code for tokens."""
+        provider = authorization.provider
+        session = async_get_clientsession(self.hass)
+        async with session.post(
+            provider.token_url,
+            data={
+                "client_id": provider.client_id,
+                "grant_type": "authorization_code",
+                "code": authorization.code,
+                "redirect_uri": provider.redirect_uri,
+                "code_verifier": self._code_verifier,
+            },
+            timeout=_TOKEN_TIMEOUT,
+        ) as resp:
+            if resp.status >= 400:
+                _LOGGER.error(
+                    "ANWB %s login answered HTTP %s to the authorization code: %s",
+                    provider.key,
+                    resp.status,
+                    await _async_refusal_reason(resp),
+                )
+            resp.raise_for_status()
+            token_data = await resp.json()
+
+        return _validated_tokens(token_data)
+
+    async def _async_finish(
+        self, authorization: AuthorizationCode, token_data: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """Store the tokens in a new entry or in the entry being reauthenticated."""
+        data = {
+            "auth_implementation": DOMAIN,
+            CONF_LOGIN_PROVIDER: authorization.provider.key,
+            "token": token_data,
+        }
+        if self._reauth_entry is not None:
+            return self.async_update_reload_and_abort(self._reauth_entry, data=data)
+
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(title="ANWB Energie Account", data=data)
+
+    async def _async_step_paste(
+        self, step_id: str, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
+        """Show a paste form, or act on the address the user pasted into it."""
+        if self._oauth_state is None:
+            self._prepare_authorization()
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            # The paste holds login transaction data: never log it.
+            pasted = str(user_input.get(CONF_PASTED_ADDRESS, ""))
+            authorization = authorization_code_from_paste(pasted, self._oauth_state)
+            if authorization is not None:
+                try:
+                    token_data = await self._async_exchange_code(authorization)
+                except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+                    # Neither the code nor the response body may be logged.
+                    _LOGGER.error(
+                        "ANWB %s login did not exchange the authorization code: "
+                        "%s (HTTP status %s)",
+                        authorization.provider.key,
+                        type(err).__name__,
+                        getattr(err, "status", "none"),
+                    )
+                    errors["base"] = _exchange_error(err)
+                else:
+                    return await self._async_finish(authorization, token_data)
+            elif is_login_page_address(pasted):
+                # The address bar still shows the login page: explain how to
+                # reach the callback the browser could not open.
+                step_id = STEP_COPY_ADDRESS
+            else:
+                errors["base"] = "invalid_auth"
+
+        return self.async_show_form(
+            step_id=step_id,
+            description_placeholders=dict(self._login_links),
+            data_schema=vol.Schema({vol.Required(CONF_PASTED_ADDRESS): str}),
+            errors=errors,
+        )
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle a flow start."""
-        await async_import_client_credential(
-            self.hass,
-            DOMAIN,
-            ClientCredential(CLIENT_ID, "", name="ANWB Energie Account"),
-        )
-
-        if self.auth_url is None:
-            self._prepare_authorization()
-
-        errors = {}
-        if user_input is not None:
-            url = user_input.get("auth_code_url", "")
-            try:
-                code = _authorization_code_from_callback(url, self._oauth_state)
-                if code is None:
-                    errors["base"] = "invalid_auth"
-                else:
-                    # Exchange code for token
-                    session = async_get_clientsession(self.hass)
-                    async with session.post(
-                        OAUTH2_TOKEN,
-                        data={
-                            "client_id": CLIENT_ID,
-                            "grant_type": "authorization_code",
-                            "code": code,
-                            "redirect_uri": OAUTH2_REDIRECT_URI,
-                            "code_verifier": self.code_verifier,
-                        },
-                    ) as resp:
-                        resp.raise_for_status()
-                        token_data = await resp.json()
-                        if "expires_in" in token_data:
-                            token_data["expires_at"] = (
-                                time.time() + token_data["expires_in"]
-                            )
-
-                    await self.async_set_unique_id(DOMAIN)
-                    self._abort_if_unique_id_configured()
-
-                    return self.async_create_entry(
-                        title="ANWB Energie Account",
-                        data={
-                            "auth_implementation": DOMAIN,
-                            "token": token_data,
-                        },
-                    )
-            except Exception:  # noqa: BLE001
-                _LOGGER.error("Failed to authenticate")
-                errors["base"] = "invalid_auth"
-
-        return self.async_show_form(
-            step_id="user",
-            description_placeholders={"auth_url": self.auth_url},
-            data_schema=vol.Schema({vol.Required("auth_code_url"): str}),
-            errors=errors,
-        )
+        return await self._async_step_paste("user", user_input)
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
         """Perform reauth upon an API authentication error."""
         self._reauth_entry = self.hass.config_entries.async_get_entry(
             self.context["entry_id"]
         )
-        self.code_verifier = None
-        self.auth_url = None
         self._oauth_state = None
         return await self.async_step_reauth_confirm()
 
@@ -183,50 +230,10 @@ class ANWBConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Confirm reauth."""
-        if self.auth_url is None:
-            self._prepare_authorization()
+        return await self._async_step_paste("reauth_confirm", user_input)
 
-        errors = {}
-        if user_input is not None:
-            url = user_input.get("auth_code_url", "")
-            try:
-                code = _authorization_code_from_callback(url, self._oauth_state)
-                if code is None:
-                    errors["base"] = "invalid_auth"
-                else:
-                    # Exchange code for token
-                    session = async_get_clientsession(self.hass)
-                    async with session.post(
-                        OAUTH2_TOKEN,
-                        data={
-                            "client_id": CLIENT_ID,
-                            "grant_type": "authorization_code",
-                            "code": code,
-                            "redirect_uri": OAUTH2_REDIRECT_URI,
-                            "code_verifier": self.code_verifier,
-                        },
-                    ) as resp:
-                        resp.raise_for_status()
-                        token_data = await resp.json()
-                        if "expires_in" in token_data:
-                            token_data["expires_at"] = (
-                                time.time() + token_data["expires_in"]
-                            )
-
-                    return self.async_update_reload_and_abort(
-                        self._reauth_entry,
-                        data={
-                            "auth_implementation": DOMAIN,
-                            "token": token_data,
-                        },
-                    )
-            except Exception:  # noqa: BLE001
-                _LOGGER.error("Failed to authenticate during reauth")
-                errors["base"] = "invalid_auth"
-
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            description_placeholders={"auth_url": self.auth_url},
-            data_schema=vol.Schema({vol.Required("auth_code_url"): str}),
-            errors=errors,
-        )
+    async def async_step_copy_address(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Guide the user to the callback address the browser hides."""
+        return await self._async_step_paste(STEP_COPY_ADDRESS, user_input)
