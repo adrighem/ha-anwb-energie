@@ -1,7 +1,7 @@
 """Kraken DAY_INTERVAL statistics probe with per-line detail (issue #29).
 
-Fetches CONSUMPTION and GENERATION daily measurements like the integration's
-``kraken_costs`` module, additionally selecting per-statistic ``label``,
+Fetches CONSUMPTION and GENERATION daily measurements like the query in the
+integration's ``kraken_graphql`` module, additionally selecting per-statistic ``label``,
 ``value`` and ``unit`` when the undocumented schema accepts them. The report
 aggregates per month and per label and compares refund-line kWh with monthly
 and cumulative netting.
