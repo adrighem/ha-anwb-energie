@@ -35,6 +35,7 @@ sys.modules["homeassistant.components.sensor"] = MagicMock()
 
 
 class SensorDeviceClass:
+    TIMESTAMP = "timestamp"
     ENERGY = "energy"
     MONETARY = "monetary"
     GAS = "gas"
@@ -53,6 +54,7 @@ class SensorEntityDescription:
     native_unit_of_measurement: str | None = None
     state_class: str | None = None
     translation_key: str | None = None
+    entity_category: str | None = None
     entity_registry_enabled_default: bool = True
 
 
@@ -69,6 +71,13 @@ sys.modules["homeassistant.components.sensor"].SensorEntity = SensorEntity
 
 sys.modules["homeassistant.const"] = MagicMock()
 sys.modules["homeassistant.const"].CURRENCY_EURO = "€"
+
+
+class EntityCategory:
+    DIAGNOSTIC = "diagnostic"
+
+
+sys.modules["homeassistant.const"].EntityCategory = EntityCategory
 
 
 class UnitOfEnergy:
@@ -505,6 +514,8 @@ async def test_clean_install_exposes_only_distinct_supported_entities():
         "gas_year_to_date",
         "gas_year_to_date_cost",
         "gas_current_price",
+        "last_meter_reading_received",
+        "predicted_annual_settlement",
     }
 
 
@@ -527,6 +538,8 @@ async def test_clean_install_without_gas_does_not_expose_gas_entities():
         "electricity_export_year_to_date_market_value",
         "electricity_current_price",
         "electricity_market_price",
+        "last_meter_reading_received",
+        "predicted_annual_settlement",
     }
     assert keys.isdisjoint(GAS_SENSOR_KEYS)
 
@@ -678,6 +691,11 @@ async def test_existing_gas_entities_become_unavailable_without_gas_contract():
         ),
         ("gas_month_to_date_cost", "gas_month_to_date_cost"),
         ("gas_month_to_date_total_cost", "gas_month_to_date_total_cost"),
+        # Unknown fixed costs: no provider figure, no built-in constant.
+        ("electricity_month_to_date_fixed_cost", "electricity_month_to_date_fixed_cost"),
+        ("gas_month_to_date_fixed_cost", "gas_month_to_date_fixed_cost"),
+        ("fixed_cost", "electricity_month_to_date_fixed_cost"),
+        ("total_cost", "electricity_month_to_date_total_cost"),
     ],
 )
 def test_incomplete_cost_estimates_are_unavailable(key, value_key):
@@ -1045,7 +1063,7 @@ def test_non_monthly_sensor_has_no_last_reset():
             },
             {
                 "estimated": True,
-                "fixed_cost_source": "hardcoded_fallback",
+                "fixed_cost_source": "kraken_statistics",
             },
         ),
         (
@@ -1059,7 +1077,7 @@ def test_non_monthly_sensor_has_no_last_reset():
                     "import": {"covered": 20, "total": 22},
                     "export": {"covered": 8, "total": 10},
                 },
-                "fixed_cost_source": "hardcoded_fallback",
+                "fixed_cost_source": "kraken_statistics",
             },
         ),
         (
@@ -1132,7 +1150,7 @@ def test_cost_sensors_expose_estimate_metadata(keys, expected):
         "year_to_date_cost_calculation_method": (
             "daily_closed_months_hourly_current_month"
         ),
-        "electricity_fixed_cost_source": "hardcoded_fallback",
+        "electricity_fixed_cost_source": "kraken_statistics",
         "gas_fixed_cost_source": "account_cache",
     }
 
@@ -1330,3 +1348,72 @@ def test_export_market_value_sensor_state_and_attributes(key, value_key, coverag
     assert sensor.native_value is None
     assert key in COST_ESTIMATE_SENSOR_KEYS
     assert key in MONTHLY_MONETARY_SENSOR_KEYS | YEARLY_MONETARY_SENSOR_KEYS
+
+
+def _overview_sensor(key, **values):
+    coordinator = MagicMock()
+    coordinator.last_update_success = True
+    coordinator.data = {"account_number": "12345", **values}
+    description = next(desc for desc in SENSOR_TYPES if desc.key == key)
+    return ANWBEnergieAccountSensor(coordinator, description)
+
+
+def test_last_meter_reading_sensor_is_a_diagnostic_timestamp():
+    """The reading time is passed on unrounded and unknown when not reported."""
+    received = datetime.datetime(2026, 12, 24, 7, 40, tzinfo=datetime.timezone.utc)
+    sensor = _overview_sensor(
+        "last_meter_reading_received", last_meter_reading_received=received
+    )
+
+    assert sensor.entity_description.device_class == "timestamp"
+    assert sensor.entity_description.entity_category == "diagnostic"
+    assert sensor.native_value == received
+    assert sensor.available is True
+    assert sensor.last_reset is None
+
+    sensor.coordinator.data["last_meter_reading_received"] = None
+    assert sensor.native_value is None
+    assert sensor.available is True
+
+
+def test_predicted_settlement_sensor_reports_anwb_value_and_details():
+    """The prediction keeps ANWB's sign and carries the projection details."""
+    settlement_date = datetime.datetime(
+        2026, 12, 31, 23, tzinfo=datetime.timezone.utc
+    )
+    sensor = _overview_sensor(
+        "predicted_annual_settlement",
+        predicted_annual_settlement=99.25,
+        settlement_date=settlement_date,
+        settlement_status="AVAILABLE",
+        remaining_billing_months=0,
+        monthly_instalment=15.0,
+        proposed_monthly_instalment=15.0,
+    )
+
+    assert sensor.native_value == 99.25
+    assert sensor.entity_description.device_class == "monetary"
+    assert sensor.entity_description.state_class is None
+    assert sensor.entity_description.estimate is False
+    assert sensor.last_reset is None
+    assert sensor.extra_state_attributes == {
+        "sign_convention": "as reported by ANWB, unverified",
+        "settlement_date": settlement_date,
+        "settlement_status": "AVAILABLE",
+        "remaining_billing_months": 0,
+        "monthly_instalment": 15.0,
+        "proposed_monthly_instalment": 15.0,
+    }
+
+
+def test_pending_settlement_is_unknown_not_unavailable():
+    """With status PENDING there is no amount yet, but the status is shown."""
+    sensor = _overview_sensor(
+        "predicted_annual_settlement",
+        predicted_annual_settlement=None,
+        settlement_status="PENDING",
+    )
+
+    assert sensor.native_value is None
+    assert sensor.available is True
+    assert sensor.extra_state_attributes["settlement_status"] == "PENDING"

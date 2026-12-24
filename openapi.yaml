@@ -1,22 +1,25 @@
 openapi: 3.1.0
 info:
   title: ANWB Energie API
-  version: 1.3.0
+  version: 1.4.0
   description: >
     Unofficial OpenAPI map for the undocumented APIs used by ANWB Energie.
     The Home Assistant integration currently uses OAuth 2.0 PKCE, exchanges the
     resulting ANWB access token for a Kraken bearer token, reads account metadata
     through Kraken GraphQL, reads consumption/production through the ANWB Energy
-    Services account cache endpoints, and reads dynamic tariffs from public ANWB
-    tariff endpoints.
+    Services account cache endpoints, reads the last meter reading time and the
+    annual balance projection through account endpoints, and reads dynamic
+    tariffs from the public v1 ANWB tariff endpoints.
 
     This specification is based on the integration code, authenticated probes
     performed on 2026-06-15 and 2026-06-17, an unauthenticated tariff-range
     probe performed on 2026-07-23, and reverse-engineering and verification
     against the official Android app nl.anwb.energie v6.30.1 (build 1301)
-    performed on 2026-10-11. Customer account and consumption responses still
-    require a valid user token and their full schema should be treated as
-    partially inferred.
+    performed on 2026-10-11, analysis of app versions 7.4.0 (build 1328) and
+    7.31.0 (build 1335) and an unauthenticated tariff-range probe performed on
+    2026-12-24. Customer account and consumption responses still require a
+    valid user token and their full schema should be treated as partially
+    inferred.
 servers:
   - url: https://api.anwb.nl
     description: ANWB Energy Services API
@@ -29,7 +32,7 @@ tags:
   - name: Legacy
 
 x-anwb-verification:
-  checked_at: "2026-10-11"
+  checked_at: "2026-12-24"
   notes:
     - Public tariff endpoints returned HTTP 200 without an Authorization header.
     - A 2026-07-23 follow-up found that v2 tariff endpoints return multi-day DAY ranges, while multi-day HOUR ranges return HTTP 500.
@@ -50,6 +53,53 @@ x-anwb-verification:
     - A 2026-10-11 analysis of official Android app nl.anwb.energie v6.30.1 (build 1301) confirmed active production endpoints: OAuth Client ID 57fe1448-00e6-47f2-bb50-c0935640b1fa, /energy/energy-services/v1/auth/kraken-token, Kraken GraphQL, /energy/energy-services/v2/tarieven/{electricity,gas}, and /energy/energy-services/v1/accounts/{account_number}/{electricity,production,gas}/cache match integration usage.
     - A 2026-10-11 probe confirmed /energy/energy-services/v3/tarieven/electricity/actueel returns a 72-hour rolling hourly series and /energy/energy-services/v3/tarieven/gas/actueel returns 24 hourly points plus a currentPrices object (until6, after6) without query parameters.
     - A 2026-10-11 probe confirmed /energy/energy-services/v3/accounts/{account_number}/tussenstand requires maandbedrag and contractStartDate query parameters and returns HTTP 401 without Authorization.
+    - A 2026-12-24 unauthenticated probe found v1 and v2 /tarieven/{electricity,gas} byte-identical for the same query. v3 /tarieven/{electricity,gas} returned the same data rows, added a statistics object (min, max, average) and dropped the interval field.
+    - On 2026-12-24 all three tariff versions accepted interval HOUR, DAY, MONTH and YEAR. QUARTER and a missing interval, startDate or endDate returned HTTP 400.
+    - On 2026-12-24 tariff startDate and endDate behaved as literal instants. A bucket (hour, Amsterdam local day, month or year) carried prices only when it lay completely inside the requested range; a partly covered first or last bucket was returned with null prices. An endDate of 23:59:59.999 therefore nulls the last bucket, and an endDate on the exact bucket boundary does not.
+    - On 2026-12-24 multi-day HOUR tariff ranges returned HTTP 200 (HTTP 500 on 2026-07-23). Every interval prices only the first 200 buckets of a response; later rows carry null prices (9, 61 and 354 day HOUR ranges and 250 and 300 day DAY ranges all returned exactly 200 priced rows).
+    - App versions 7.4.0 and 7.31.0 call the ranged tariffs through v1 and the current tariffs through v3 /actueel. Neither bundle references the v2 or v3 ranged tariff endpoints. The integration calls v1.
+    - App version 7.31.0 adds a remote feature flag onewelcome-login ("Logs customers in with OneWelcome instead of Akamai. Rolled out in batches.", default false). The OneWelcome issuer is https://login.anwb.nl/oauth with client energie-client. The integration uses the Akamai login described under securitySchemes.OAuth2, whose discovery document still answered on 2026-12-24. Whether Akamai logins keep working for migrated customers is not verified.
+    - Authenticated re-probe on 2026-12-24 (read-only, one account with electricity, solar export and no gas). The Akamai login, token refresh and kraken-token exchange still worked. kraken-token returned HTTP 201 with and without a JSON body and for authProvider akamai and onewelcome alike.
+    - 2026-12-24, account cache: hasGap and the cost fields follow the alignment of the request, not the data. A request whose startDate and endDate both fall on Europe/Amsterdam local midnight returned hasGap false and populated vasteKosten and variabeleKosten on every HOUR, DAY and MONTH row. The same closed window with endDate 1 ms earlier or later, a mid-day start or end, or 00:00:00.000Z boundaries returned hasGap true and zero costs on every HOUR and DAY row. usage was identical in all cases. An endDate in the future is clamped to the end of the available data, which is a local midnight, so it counts as aligned. This supersedes the earlier delayed-backfill, HOUR-only and data-gap readings.
+    - 2026-12-24, account cache: interval accepts HOUR, DAY and MONTH only (YEAR and QUARTER return HTTP 400 INTERVAL_INVALID_VALUE). There is no row limit; a full-year HOUR request returned 8568 rows. Data ran through the previous local day. A contractStartDate after the requested range returned zero rows; an earlier one changed nothing. Local-offset timestamps are accepted. An ANWB OAuth token instead of the Kraken token returned HTTP 401.
+    - 2026-12-24: aligned cache MONTH costs equal the Kraken DAY_INTERVAL statistics summed per month for import, per component. For export the cache values every exported kWh at the all-in price, while Kraken books the market value on exported kWh and the netting refund on imported kWh.
+    - 2026-12-24: the endpoints under x-anwb-app-endpoints were called with GET where the entry shows a status. Endpoints that change account state were not called.
+    - Integration change on 2026-12-24, superseding the statements above about what the integration calls. It requests ranged tariffs through v1 instead of v2, with startDate and endDate on exact bucket boundaries, and it now calls GET /v0/accounts/{account_number}, /v0/accounts/{account_number}/state-of-account and /v3/accounts/{account_number}/tussenstand every 6 hours.
+
+x-anwb-app-endpoints:
+  description: >
+    Energy Services endpoints referenced by the Android app bundle. Unless a
+    note says so, the integration does not use them. Entries with a status were called once with GET
+    and a Kraken bearer token on 2026-12-24; fields lists the observed
+    top-level response fields. Entries without a status were not called.
+    Paths are relative to /energy/energy-services.
+  checked_at: "2026-12-24"
+  app_versions:
+    - "7.4.0 (1328)"
+    - "7.31.0 (1335)"
+  endpoints:
+    - {method: GET, path: "/v1/auth/check-anwb-auth", status: 200, fields: [success], note: "Takes the ANWB OAuth bearer; the Kraken bearer returns HTTP 401."}
+    - {method: POST, path: "/v1/auth/refresh-token", note: "Not called. Body carries refreshToken plus app metadata; sent without Authorization."}
+    - {method: GET, path: "/v0/accounts", status: 200, note: "Array of the account object below."}
+    - {method: GET, path: "/v0/accounts/{account_number}", status: 200, fields: [accountNumber, propertyId, address, products, hasSmartMeter, maandbedrag, status, contractType, validFrom, validTo, agreedAt, createdAt], note: "products holds electricity and gas booleans. validFrom is the contract start. Observed status ACTIVE, contractType DYNAMIC. The integration reads maandbedrag and validFrom to request the tussenstand."}
+    - {method: GET, path: "/v0/account/user-contact-information", status: 200, fields: [firstName, surname, birthDate, email, mobile, landline]}
+    - {method: GET, path: "/v0/accounts/{account_number}/balance", status: 200, fields: [balance, status], note: "Observed status CLEARED."}
+    - {method: GET, path: "/v0/accounts/{account_number}/betaalgegevens", status: 200, fields: [address, paymentMethod]}
+    - {method: GET, path: "/v0/accounts/{account_number}/state-of-account", status: 200, fields: [lastReadingReceivedAt, errors], note: "Used by the integration for the last meter reading sensor."}
+    - {method: GET, path: "/v0/accounts/{account_number}/end-of-netting", status: 200, fields: [accountNumber, nettingImpactRange, improvedUsage, competitorInformationDate, competitorPrice, minimalThresholdFailed], note: "Marketing estimate of the yearly impact of the end of net metering; nettingImpactRange is a text range in euro, competitorPrice appears to be in cent per kWh. No tariff or rate for 2027."}
+    - {method: GET, path: "/v0/accounts/{account_number}/maandbedrag-bounds", query: [maandbedrag], since: "7.31.0", status: 200, fields: [status, maandbedrag, settlementPeriodEndsAt], note: "maandbedrag is required (HTTP 400 without) and the response object holds current, lowerBound and upperBound as decimal strings."}
+    - {method: POST, path: "/v0/accounts/{account_number}/monthly-payment", note: "Not called; changes the instalment."}
+    - {method: GET, path: "/v0/accounts/{account_number}/lichtpunten", since: "7.31.0", status: 200, note: "Year-in-review campaign figures as display strings (totals, average price per kWh, hours of free electricity)."}
+    - {method: POST, path: "/v0/accounts/{account_number}/lichtpunten/feedback", since: "7.31.0", note: "Not called."}
+    - {method: GET, path: "/v0/accounts/{account_number}/referral-data", status: 200, fields: [currentReferralSchemeAmount, referrals, totalVerifiedReferralAmount, totalPendingReferralAmount, referralCode]}
+    - {method: GET, path: "/v0/accounts/{account_number}/payment-methods/current", status: 200, fields: [id, paymentMethodType, accountHolder, maskedIban, validFrom, preferredFrom]}
+    - {method: GET, path: "/v1/accounts/{account_number}/facturen", status: 200, fields: [data], note: "Rows: date, id, pdfLink, pdfLinkExpirationDate, factuurType, amount (euro). pdfLink is a pre-signed download URL that expires within about an hour."}
+    - {method: GET, path: "/v2/accounts/{account_number}/invoicing", status: 200, fields: [cursor, data], note: "Rows: id, linkId, date, factuurType, state, amount, openAmount (euro). Observed factuurType monthlyFactuur, state PAID."}
+    - {method: GET, path: "/v2/accounts/{account_number}/invoicing/{invoice_id}/pdf", note: "Not called."}
+    - {method: GET, path: "/v2/accounts/{account_number}/invoicing/dashboard-summary", status: 200, fields: [urgentMoveIn, unpaidFacturen, hasMoreUnpaid]}
+    - {method: GET, path: "/v3/accounts/{account_number}/invoicing/dashboard-summary", status: 200, fields: [urgentMoveIn, unpaidFacturen, hasMultiple]}
+    - {method: GET, path: "/v1/anwb-energy-app-notification", status: 200, note: "Public; returned an empty array with and without a token."}
+    - {method: GET, path: "/v1/min-supported-mobile-app-version", status: 200, note: 'Public. Returned {"ios":"1355","android":"1335"}.'}
 
 components:
   securitySchemes:
@@ -91,9 +141,15 @@ components:
         format: date-time
       description: >
         Start value for the requested range. Account-cache endpoints use it as
-        a timestamp boundary. The v2 tariff endpoints instead interpret a
-        `00:00:00.000Z` value as a Europe/Amsterdam calendar-day label; it is
-        not a literal UTC boundary.
+        a timestamp boundary; unless both boundaries fall on Europe/Amsterdam
+        local midnight, HOUR and DAY rows come back with hasGap true and zero
+        costs (see UsageCacheEntry.hasGap). On 2026-12-24 the tariff endpoints also treated
+        it as a literal instant (a `00:00:00.000Z` start returned hourly rows
+        from 01:00+01:00 in winter and 02:00+02:00 in summer); the earlier
+        reading as a Europe/Amsterdam calendar-day label was not reproduced.
+        A bucket that starts before startDate is returned with null prices.
+        The app sends local-offset values such as
+        `2026-12-23T00:00:00.000+01:00`.
     EndDateTime:
       in: query
       name: endDate
@@ -103,9 +159,14 @@ components:
         format: date-time
       description: >
         End value for the requested range. Account-cache endpoints use it as a
-        timestamp boundary. The v2 tariff endpoints interpret the date as a
-        Europe/Amsterdam calendar-day label. Observed DAY responses omit the
-        start label, so callers that need that day include one leading label.
+        timestamp boundary and clamp a future value to the end of the
+        available data. On 2026-12-24 the tariff endpoints treated it as a
+        literal instant: a bucket that ends after endDate is still returned
+        but with null prices. `23:59:59.999` therefore nulls the last hour,
+        day, month or year, while an endDate on the exact bucket boundary
+        (the next midnight) returns every bucket priced. DAY buckets are
+        Europe/Amsterdam local days, so a `00:00:00.000Z` start nulls the
+        first day. The integration puts both boundaries on a bucket boundary.
     ContractStartDate:
       in: query
       name: contractStartDate
@@ -124,9 +185,9 @@ components:
           - HOUR
           - DAY
           - MONTH
-          - YEAR
       description: >
-        ANWB account-cache aggregation interval. The integration uses HOUR for
+        ANWB account-cache aggregation interval. YEAR and QUARTER returned
+        HTTP 400 on 2026-12-24. Responses are not capped in rows. The integration uses HOUR for
         month-to-date usage and the current-month part of year-to-date cost
         estimates, DAY for the completed-prior-month part of year-to-date cost
         estimates, and MONTH for authoritative year-to-date usage and
@@ -140,19 +201,34 @@ components:
         enum:
           - HOUR
           - DAY
+          - MONTH
+          - YEAR
       description: >
-        Tariff aggregation interval. HOUR returns hourly electricity and gas
-        data for a single-day range. Complete closed-local-day HOUR tariff sets
+        Tariff aggregation interval. The integration uses HOUR and DAY. MONTH
+        and YEAR were accepted on 2026-12-24; QUARTER returned HTTP 400. Every
+        interval prices at most the first 200 buckets of one response, which
+        is 8 full days for HOUR. Multi-day HOUR ranges returned HTTP 500 on
+        2026-07-23 and HTTP 200 on 2026-12-24. Complete closed-local-day HOUR tariff sets
         are persisted in the integration-local tariff cache for month-to-date
         estimates, while the current day and tomorrow remain refreshable. DAY
         returned multi-day data during the 2026-07-23 verification. Issue 28
         reports a 200-price limit, with later rows carrying null prices.
-        The integration splits DAY ranges into windows of at most 190
-        calendar-day labels including padding, overlapping boundary labels.
+        The integration requests DAY ranges from and to Europe/Amsterdam
+        midnight in non-overlapping windows of at most 200 days, and HOUR
+        ranges of at most 8 Home Assistant local days.
         Finite DAY points are persisted individually for year-to-date estimates, which
         remain unavailable until every non-zero usage day has a tariff.
         Electricity HOUR market-price gaps remain retryable even when all-in
         prices are complete and persisted; gas does not require market prices.
+    TariffCommodity:
+      in: path
+      name: commodity
+      required: true
+      schema:
+        type: string
+        enum:
+          - electricity
+          - gas
     Maandbedrag:
       in: query
       name: maandbedrag
@@ -288,10 +364,38 @@ components:
           enum:
             - HOUR
             - DAY
+            - MONTH
+            - YEAR
         data:
           type: array
           items:
             $ref: "#/components/schemas/TariffPoint"
+
+    TariffStatistics:
+      type: object
+      additionalProperties: true
+      description: >
+        Minimum, maximum and average over the priced rows of a v3 ranged
+        tariff response, in euro cents. Null rows are ignored.
+      properties:
+        min:
+          $ref: "#/components/schemas/TariffValues"
+        max:
+          $ref: "#/components/schemas/TariffValues"
+        average:
+          $ref: "#/components/schemas/TariffValues"
+
+    TariffV3Response:
+      type: object
+      additionalProperties: true
+      description: Same data rows as TariffResponse, without the interval field.
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TariffPoint"
+        statistics:
+          $ref: "#/components/schemas/TariffStatistics"
 
     CurrentGasPrices:
       type: object
@@ -328,16 +432,64 @@ components:
     TussenstandResponse:
       type: object
       additionalProperties: true
-      description: Intermediate annual balance forecast response.
+      description: >
+        Intermediate annual balance forecast response, observed 2026-12-24.
+        Amounts are euro. jaaroverzicht.data.actual for a month equalled the
+        aligned account-cache import total (variable plus fixed) plus the
+        production total, so it assumes full netting of every exported kWh.
+        Month values are the UTC instant of the Amsterdam month start.
+      properties:
+        tussenstand:
+          type: object
+          additionalProperties: true
+          properties:
+            status:
+              type: string
+              description: Observed AVAILABLE and PENDING.
+            maandbedrag:
+              type:
+                - object
+                - "null"
+              additionalProperties: true
+              description: current, lowerBound, upperBound and proposed as decimal strings.
+            annualBill:
+              type:
+                - object
+                - "null"
+              additionalProperties: true
+              description: date, prediction (decimal string) and remainingBillingMonths.
+        jaaroverzicht:
+          type: object
+          additionalProperties: true
+          properties:
+            year:
+              type: integer
+            data:
+              type: array
+              description: Twelve rows with month, expected and actual.
+              items:
+                type: object
+                additionalProperties: true
+            maandbedrag:
+              type: array
+              description: Twelve rows with month and maandbedrag.
+              items:
+                type: object
+                additionalProperties: true
 
     FixedCosts:
       type: object
       description: >
-        Fixed-cost fields returned inside account cache rows. Populated when
-        hasGap is false (issue #30, 2026-10); zero was observed when hasGap is
-        true and on limited accounts. total is the hour's share of the fixed
-        costs for HOUR rows. The integration sums total over the month-to-date
-        HOUR rows and falls back to constants if any row has a gap.
+        Fixed-cost fields returned inside account cache rows, in euro. Populated
+        when hasGap is false, which on 2026-12-24 depended on the request
+        boundaries (see UsageCacheEntry.hasGap), for HOUR, DAY and MONTH rows;
+        zero when hasGap is true. Import rows only; production rows carry
+        zero. abonnementsKosten is a flat amount per month, netbeheerKosten
+        and verminderingEnergieBelasting are spread per day. Over a year the
+        total equalled the Kraken STANDING_CHARGE_COST statistics. total is
+        the hour's share of the fixed costs for HOUR rows. The integration sums total over the month-to-date
+        HOUR rows when Kraken statistics are unavailable, and reports the
+        fixed costs as unavailable if any row has a gap.
       additionalProperties: true
       properties:
         abonnementsKosten:
@@ -352,9 +504,15 @@ components:
     VariableCosts:
       type: object
       description: >
-        Variable-cost fields returned inside account cache rows. Populated when
-        hasGap is false (issue #30, 2026-10); zero was observed when hasGap is
-        true and on limited accounts. The Home Assistant integration computes
+        Variable-cost fields returned inside account cache rows, in euro.
+        Populated when hasGap is false, which on 2026-12-24 depended on the
+        request boundaries (see UsageCacheEntry.hasGap); zero when hasGap is
+        true. For import, monthly dynamischeKosten, inkoopKosten and the sum
+        of the energieBelasting fields equalled the Kraken statistics
+        SUPPLIER_DYNAMIC_COST, SUPPLIER_PURCHASING_COST and ENERGY_TAX_STEP_1.
+        Production rows are negative and value every exported kWh at market
+        price plus purchasing costs plus energy tax (full netting per exported
+        kWh), which differs from the Kraken booking. The Home Assistant integration computes
         variable costs from the public tariff endpoints, using HOUR for the
         current month and DAY for completed prior months, instead of using
         variabeleKosten.total.
@@ -386,10 +544,14 @@ components:
         hasGap:
           type: boolean
           description: >
-            Gap marker returned by the cache endpoint. Verified rows with
-            non-zero usage also had hasGap true, so this should not by itself be
-            interpreted as "discard this sample". Cost fields are populated
-            only when hasGap is false.
+            Not a data-quality marker. On 2026-12-24 it was false on every row
+            when startDate and endDate both fell on Europe/Amsterdam local
+            midnight (or endDate lay in the future), and true on every HOUR and
+            DAY row when either boundary was off by as little as 1 ms, fell
+            mid-day, or was 00:00:00.000Z. For MONTH only the partly covered
+            month was flagged. usage is identical either way, so a true value
+            is no reason to discard a row. Cost fields are populated only when
+            hasGap is false.
         usage:
           type: number
         vasteKosten:
@@ -407,7 +569,6 @@ components:
             - HOUR
             - DAY
             - MONTH
-            - YEAR
         unit:
           type: string
           description: Observed values include kWh for electricity/production and m3 for gas.
@@ -565,6 +726,32 @@ paths:
             - profile
             - email
             - offline_access
+      requestBody:
+        required: false
+        description: >
+          The integration sends no body. App versions 7.4.0 and 7.31.0 send
+          app metadata and the login provider. On 2026-12-24 the endpoint
+          returned HTTP 201 without a body, and with authProvider akamai or
+          onewelcome for an Akamai token.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              properties:
+                appVersion:
+                  type: string
+                appFingerprint:
+                  type: string
+                appBuildNumber:
+                  type: string
+                appLaunchSource:
+                  type: string
+                platform:
+                  type: string
+                authProvider:
+                  type: string
+                  description: Login provider of the bearer token; the app knows akamai and onewelcome.
       responses:
         "201":
           description: Kraken token response.
@@ -757,6 +944,9 @@ paths:
         Calculates the projected annual balance (tussenstand) comparing instalments paid
         to actual consumption and dynamic costs. Observed in the official mobile app.
         Requires authenticated Kraken token and mandatory query parameters.
+        The integration exposes tussenstand.annualBill.prediction unchanged and
+        omits settlementYear. The sign of prediction is unverified; on the one
+        checked account a positive value matched a refund to the customer.
       tags:
         - Account
       security:
@@ -765,6 +955,16 @@ paths:
         - $ref: "#/components/parameters/AccountNumber"
         - $ref: "#/components/parameters/Maandbedrag"
         - $ref: "#/components/parameters/ContractStartDate"
+        - in: query
+          name: settlementYear
+          required: false
+          schema:
+            type: string
+          description: >
+            Optional four-digit year, sent by app versions 7.4.0 and 7.31.0.
+            Omitted or 2026 returned the 2026 overview on 2026-12-24. 2027
+            returned status PENDING with null maandbedrag, annualBill and
+            monthly values.
       responses:
         "200":
           description: Intermediate annual balance forecast.
@@ -789,17 +989,9 @@ paths:
     get:
       summary: Dynamic electricity tariffs
       description: >
-        Public dynamic electricity tariff endpoint. The integration queries this
-        endpoint with interval=HOUR and divides allInPrijs by 100 to expose the
-        all-in EUR/kWh price. It also divides marktprijs by 100 to expose the
-        bare market EUR/kWh price. For cost estimates, complete closed-local-day
-        HOUR tariffs are persisted in the integration-local tariff cache and
-        reused by month-to-date calculations, while open-day HOUR tariffs remain
-        refreshable. Year-to-date estimates reuse that current-month calculation
-        and add individually persisted finite DAY tariffs for completed prior
-        months. Every non-zero usage day still requires a matching tariff;
-        January is HOUR-only. DAY is used because multi-day HOUR ranges return
-        HTTP 500.
+        Public dynamic electricity tariff endpoint, byte-identical to v1 on
+        2026-12-24. Used by the integration up to version 1.5.2; it now calls
+        v1, which is the version the app calls.
       tags:
         - Prices
       security: []
@@ -819,16 +1011,9 @@ paths:
     get:
       summary: Dynamic gas tariffs
       description: >
-        Public dynamic gas tariff endpoint. The integration queries this endpoint
-        with interval=HOUR and divides allInPrijs by 100 to expose EUR/m³. During
-        verification, interval=HOUR returned hourly-expanded values. For cost
-        estimates, complete closed-local-day HOUR tariffs are persisted in the
-        integration-local tariff cache and reused by month-to-date calculations,
-        while open-day HOUR tariffs remain refreshable. Year-to-date estimates
-        reuse that current-month calculation and add individually persisted
-        finite DAY tariffs for completed prior months. Every non-zero usage day
-        still requires a matching tariff; January is HOUR-only. DAY is used
-        because multi-day HOUR ranges return HTTP 500.
+        Public dynamic gas tariff endpoint, byte-identical to v1 on
+        2026-12-24. Used by the integration up to version 1.5.2; it now calls
+        v1, which is the version the app calls.
       tags:
         - Prices
       security: []
@@ -843,6 +1028,79 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TariffResponse"
+
+  /energy/energy-services/v1/tarieven/{commodity}:
+    get:
+      summary: Dynamic tariffs (v1, used by the app)
+      description: >
+        Public ranged tariff endpoint. On 2026-12-24 it returned responses
+        byte-identical to v2 for the same query, for electricity and gas. App
+        versions 7.4.0 and 7.31.0 call this version, with local-offset
+        startDate and endDate values and interval HOUR, DAY, MONTH or YEAR.
+
+        The integration calls this endpoint with UTC instants on bucket
+        boundaries. It divides allInPrijs by 100 to expose the all-in price per
+        kWh or m³ and, for electricity, marktprijs by 100 for the bare market
+        price. HOUR requests run from Home Assistant local midnight to local
+        midnight (at most 8 days) and DAY requests from and to Europe/Amsterdam
+        midnight (at most 200 days). Complete closed-day tariffs are persisted
+        in the integration-local tariff cache, while the current day and
+        tomorrow remain refreshable. Year-to-date estimates combine the
+        current-month HOUR calculation with DAY tariffs for completed prior
+        months, and every non-zero usage day requires a matching tariff.
+      tags:
+        - Prices
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/TariffCommodity"
+        - $ref: "#/components/parameters/StartDateTime"
+        - $ref: "#/components/parameters/EndDateTime"
+        - $ref: "#/components/parameters/TariffInterval"
+      responses:
+        "200":
+          description: Tariff data.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TariffResponse"
+        "400":
+          description: Missing startDate, endDate or interval, or an unsupported interval.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /energy/energy-services/v3/tarieven/{commodity}:
+    get:
+      summary: Dynamic tariffs with statistics (v3)
+      description: >
+        Public ranged tariff endpoint. On 2026-12-24 it took the same query
+        parameters as v1 and v2 and returned the same data rows, plus a
+        statistics object and without the interval field. The same 200-bucket
+        price limit and partial-bucket nulls applied. Listed in the app's
+        endpoint table but not called by app versions 7.4.0 and 7.31.0. Not
+        used by the integration.
+      tags:
+        - Prices
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/TariffCommodity"
+        - $ref: "#/components/parameters/StartDateTime"
+        - $ref: "#/components/parameters/EndDateTime"
+        - $ref: "#/components/parameters/TariffInterval"
+      responses:
+        "200":
+          description: Tariff data with statistics.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TariffV3Response"
+        "400":
+          description: Missing startDate, endDate or interval, or an unsupported interval.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /energy/energy-services/v3/tarieven/electricity/actueel:
     get:

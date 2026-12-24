@@ -139,6 +139,12 @@
       },
       "current_gas_price": {
         "name": "Huidige gasprijs"
+      },
+      "last_meter_reading_received": {
+        "name": "Laatste meterstand ontvangen"
+      },
+      "predicted_annual_settlement": {
+        "name": "Verwachte jaarafrekening"
       }
     }
   }

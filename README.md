@@ -41,6 +41,12 @@ control actions.
 - An active ANWB Energie account.
 - Internet access from Home Assistant and browser access to the ANWB login page.
 - One ANWB account per Home Assistant instance.
+- Home Assistant running in the `Europe/Amsterdam` time zone is assumed. ANWB's
+  account cache returns cost figures only for requests aligned to Amsterdam
+  midnight. In other time zones it returns none, so the fixed and total cost
+  sensors depend on Kraken's cost statistics alone and are otherwise
+  unavailable. Kraken provides these for electricity only, so the gas fixed and
+  total cost sensors stay unavailable.
 
 If an ANWB login has multiple active energy accounts, the integration currently
 uses the first account returned by ANWB. There is no account selector.
@@ -96,6 +102,7 @@ Configuration is UI-only. No YAML or separate API credentials are required.
 | Tariffs | Checked every 30 minutes. The current-price sensor advances from the cached schedule on each hour. |
 | Tomorrow's electricity tariffs | Requested after 13:00 local time and exposed when ANWB has published a complete schedule. |
 | Tomorrow's gas tariffs | Requested after 06:00 local time and exposed when ANWB has published a complete schedule. |
+| Last meter reading and predicted settlement | Polled every 6 hours together with the account usage. |
 
 The integration retains complete public tariffs for closed periods so restarts
 and temporary API failures do not force the same tariff data to be fetched
@@ -141,6 +148,23 @@ detected later.
 ANWB does not expose an explicit gas-contract flag through the data used by the
 integration. Gas availability is inferred from account data and revalidated at
 the start of a new year. Temporary API gaps do not remove registered entities.
+
+### Account
+
+| Entity | Unit | Description |
+| --- | --- | --- |
+| `Last meter reading received` | time | When ANWB last received a reading from your meter. Diagnostic entity. |
+| `Predicted annual settlement` | € | ANWB's projection for the annual bill, unchanged. Attributes: `settlement_date`, `settlement_status`, `remaining_billing_months`, `monthly_instalment`, `proposed_monthly_instalment` and `sign_convention`. |
+
+Both values come straight from ANWB and are not estimates made by the
+integration. The sign of the predicted settlement is not documented by ANWB and
+not verified: on the one account checked, a positive value matched a refund to
+the customer (instalments paid minus net cost). Compare it with the ANWB app
+before you build an automation on it. While ANWB reports the status `PENDING`,
+the state is unknown. If ANWB does not answer or refuses the request, the
+integration logs a warning and updates everything else as usual. It keeps the
+earlier meter reading time, and keeps the earlier settlement values only until
+their settlement date has passed.
 
 ### Long-term statistics
 
@@ -231,7 +255,7 @@ amounts billed by ANWB.
 
 Electricity month-to-date and year-to-date costs, export values, and fixed
 charges come from ANWB's own daily cost statistics (Kraken `measurements`,
-the figures the ANWB app shows) when they are available and agree with the
+ANWB's billing figures) when they are available and agree with the
 account-cache usage. Those statistics price every hour, apply net metering
 (saldering) as a refund booked against import kWh, include the account's real
 fixed charges, and switch export to market prices on 1 January 2027 by
@@ -263,6 +287,28 @@ it. The Energy Dashboard export cost statistic stays hourly
 export times all-in price and differs from the credit by design. See
 [docs/cost-calculations.md](docs/cost-calculations.md).
 
+### Why the export credit differs from the ANWB app
+
+Import costs match the ANWB app per month. The export credit does not, for
+contracts with net metering (saldering, until 1 January 2027):
+
+- Both pay the market value of every exported kWh.
+- The net-metering part (energy tax plus purchasing fee, about € 0.13 per kWh
+  in 2026) is paid by the app per exported kWh, in the month of export. ANWB's
+  billing figures, which this integration uses, pay it per imported kWh, in
+  the month of import.
+- Per month the two therefore differ by about (import kWh minus export kWh)
+  times that amount: the integration shows a higher credit in months with
+  more import than export, typically winter, and a lower one in summer.
+- Over a year the totals are equal when import is at least as large as
+  export. With more export than import, the app also pays the net-metering
+  part on the surplus, which billing values at market price only. The app
+  marks its figure as an estimate until the annual settlement.
+
+Checked against one account for all months of 2026: import identical, export
+credit differing exactly by this rule. From 1 January 2027 net metering ends
+and both show the market value.
+
 Clean installations do not create combined total-cost sensors with generic
 fixed charges. Use the [cost calculation guide](docs/cost-calculations.md) to
 build account-specific totals from the charges on your contract or invoice.
@@ -282,17 +328,15 @@ not create them. User-enabled or user-managed aliases remain available so
 existing dashboards and automations continue to work. Untouched aliases that
 were still disabled by the integration are removed.
 
-Fixed-charge and combined-total entities are also compatibility-only. When a
-usable account-cache fixed-charge total is unavailable, their full-month
-fallback is:
-
-- electricity: €8.50 delivery charges, €39.73 network charges, and
-  -€52.41 energy-tax reduction;
-- gas: €8.50 delivery charges and €17.50 network charges.
-
-These values may not match the account, network region, or current contract.
-The `fixed_cost_source` attribute reports `kraken_statistics`,
-`account_cache`, or `hardcoded_fallback`.
+Fixed-charge and combined-total entities are also compatibility-only. Their
+fixed charges come only from ANWB: the daily cost statistics first, then the
+account cache. When neither reports them, the fixed-charge and combined-total
+entities are unavailable instead of showing a guess or a partial sum. There are
+no built-in default amounts, because grid fees differ per grid operator and
+ANWB does not publish every fee in advance. This can happen on the first day of
+a month, before any usage has arrived, when the cost statistics are also
+unavailable. The `fixed_cost_source` attribute reports `kraken_statistics` or
+`account_cache`; diagnostics show `unavailable` when there is no figure.
 
 Review dashboards, automations, and history before removing a legacy entity.
 

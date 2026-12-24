@@ -7,6 +7,7 @@ import math
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp.client_exceptions import ClientResponseError
 
 # Import the coordinator tests first: they install the Home Assistant mocks.
 from tests.test_coordinator import (
@@ -21,11 +22,9 @@ from tests.test_coordinator import (
 )
 
 # isort: split
-from custom_components.anwb_energie_account import export_valuation
-from custom_components.anwb_energie_account.kraken_costs import (
-    MARKET_VALUE_LABEL,
-    KrakenPeriodCosts,
-)
+from custom_components.anwb_energie_account import export_valuation, kraken_cost_source
+from custom_components.anwb_energie_account.kraken_costs import KrakenPeriodCosts
+from custom_components.anwb_energie_account.kraken_graphql import MARKET_VALUE_LABEL
 
 JAN_1 = datetime.date(2026, 1, 1)
 APR_1 = datetime.date(2026, 4, 1)
@@ -313,8 +312,8 @@ async def test_year_boundary_tail_and_january_month_window(auth_mock):
         ),
         patch.object(coordinator, "_async_fetch_data", new_callable=AsyncMock) as fetch,
         patch.object(
-            coordinator,
-            "_async_fetch_kraken_daily_costs",
+            coordinator.kraken_costs,
+            "async_fetch_daily_costs",
             new=AsyncMock(side_effect=_new_year_kraken),
         ),
         patch.object(coordinator, "_insert_statistics", new_callable=AsyncMock),
@@ -398,12 +397,12 @@ def _graphql_page(days, *, labelled, without_market=False):
 class _Response:
     def __init__(self, payload=None, status=200):
         self._payload = payload
-        self._status = status
+        self.status = status
 
     def raise_for_status(self):
-        if self._status >= 400:
-            raise coord_mod.ClientResponseError(
-                MagicMock(), (), status=self._status, message="rejected"
+        if self.status >= 400:
+            raise ClientResponseError(
+                MagicMock(), (), status=self.status, message="rejected"
             )
 
     async def json(self):
@@ -477,7 +476,9 @@ async def _run_april_update_via_graphql(coordinator, server):
             side_effect=lambda value: value.astimezone(AMSTERDAM),
         ),
         patch.object(
-            coord_mod, "_configured_time_zone_name", return_value="Europe/Amsterdam"
+            kraken_cost_source,
+            "configured_time_zone_name",
+            return_value="Europe/Amsterdam",
         ),
         patch.object(coordinator, "_async_fetch_data", new_callable=AsyncMock) as fetch,
         patch.object(coordinator, "_insert_statistics", new_callable=AsyncMock),
@@ -579,7 +580,7 @@ async def test_other_http_errors_do_not_downgrade_the_query(auth_mock, caplog):
 
     assert result["electricity_provider_costs_status"] == "fetch_failed"
     assert server.legacy_posts == 0
-    assert coordinator._kraken_legacy_query is False
+    assert coordinator.kraken_costs.legacy_query is False
     assert _warnings(caplog) == []
 
 

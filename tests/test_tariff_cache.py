@@ -3,30 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
-import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
-MODULE_PATH = (
-    Path(__file__).parents[1]
-    / "custom_components"
-    / "anwb_energie_account"
-    / "tariff_cache.py"
-)
-SPEC = importlib.util.spec_from_file_location("anwb_tariff_cache_tests", MODULE_PATH)
-assert SPEC is not None
-assert SPEC.loader is not None
-tariff_cache = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = tariff_cache
-SPEC.loader.exec_module(tariff_cache)
+from tests.isolated_import import load_integration_module
+
+tariff_cache = load_integration_module("tariff_cache")
 
 DailyTariffData = tariff_cache.DailyTariffData
 HourlyTariffData = tariff_cache.HourlyTariffData

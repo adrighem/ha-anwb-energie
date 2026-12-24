@@ -139,6 +139,12 @@
       },
       "current_gas_price": {
         "name": "Current gas price"
+      },
+      "last_meter_reading_received": {
+        "name": "Last meter reading received"
+      },
+      "predicted_annual_settlement": {
+        "name": "Predicted annual settlement"
       }
     }
   }

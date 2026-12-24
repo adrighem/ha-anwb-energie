@@ -1,612 +1,49 @@
-"""Coordinator for ANWB Energie Account."""
+"""Coordinators of the ANWB Energie Account integration.
+
+This module holds the consumption refresh and is the entry point for the other
+coordinator types.
+"""
 
 from __future__ import annotations
 
-import asyncio
-import calendar
-import functools
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 from typing import Any
 
-from aiohttp.client_exceptions import ClientError, ClientResponseError
-from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.models import (
-    StatisticData,
-    StatisticMeanType,
-    StatisticMetaData,
-)
-from homeassistant.components.recorder.statistics import (
-    async_add_external_statistics,
-    get_last_statistics,
-    statistics_during_period,
-)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .account_cache import AccountCacheClient, Row
+from .account_overview import AccountOverview, async_fetch_account_overview
+from .account_usage import (
+    MeterReadings,
+    async_fetch_electricity,
+    async_fetch_gas,
+    async_fetch_prior_year_tail,
+)
 from .api import AsyncConfigEntryAuth
-from .const import (
-    DOMAIN,
-    GRAPHQL_URL,
-    KRAKEN_TOKEN_URL,
-    NETBEHEERKOSTEN,
-    NETBEHEERKOSTEN_GAS,
-    VASTE_LEVERINGSKOSTEN,
-    VASTE_LEVERINGSKOSTEN_GAS,
-    VERMINDERING_ENERGIEBELASTING,
-    VERMINDERING_ENERGIEBELASTING_GAS,
+from .base_coordinator import ANWBBaseCoordinator
+from .const import DOMAIN
+from .consumption_tariffs import (
+    ConsumptionTariffs,
+    async_load_consumption_tariffs,
+    required_tariff_days,
 )
-from .cost_math import (
-    _USAGE_RECONCILIATION_ABS_TOLERANCE,
-    _USAGE_RECONCILIATION_REL_TOLERANCE,
-    _combine_tariff_coverage,
-    _daily_usage_and_variable_cost,
-    _reconcile_current_month_variable_cost,
-    _unavailable_tariff_coverage,
-    _usage_and_variable_cost,
-    _year_to_date_variable_cost,
-)
-from .kraken_costs import (
-    DAILY_COSTS_QUERY,
-    KRAKEN_MAX_PAGES,
-    KRAKEN_PAGE_SIZE,
-    LEGACY_DAILY_COSTS_QUERY,
-    MARKET_VALUE_LABEL,
-    Direction,
-    KrakenAuthError,
-    KrakenCostError,
-    KrakenDailyCost,
-    KrakenElectricityCosts,
-    KrakenLabelLog,
-    KrakenSchemaError,
-    build_electricity_costs,
-    is_auth_error_payload,
-    parse_daily_costs_page,
-    sum_account_cache_fixed_costs,
-)
-from .provider_costs import (
-    _cache_usage_per_closed_month,
-    _electricity_amounts,
-    _MeterRows,
-    _months_match,
-    _PeriodAmounts,
-    _provider_coverage,
-    _provider_electricity_costs,
-    _ProviderElectricityCosts,
-    _split_at_provider_coverage,
-)
+from .dns_fallback import may_reuse_data_after
+from .electricity_summary import summarize_electricity
+from .errors import KrakenTokenExpired
+from .gas_summary import summarize_gas
+from .kraken_cost_source import KrakenCostSource
+from .pricing_coordinator import ANWBPricingCoordinator
+from .refresh_period import RefreshPeriod
 from .statistics_import import async_insert_statistics
-from .tariff_cache import (
-    Commodity,
-    DailyTariffData,
-    HourlyTariffData,
-    TariffCache,
-)
-from .tariffs import (
-    NET_METERING_END_DATE,
-    _build_daily_export_price_map,
-    _build_export_price_map,
-    _closed_prior_month_data,
-    _daily_tariff_data,
-    _daily_tariff_map,
-    _hourly_tariff_data,
-    _is_post_cutoff_daily,
-    _is_post_cutoff_hourly,
-    _local_date_key,
-    _numeric_tariff_map,
-    _numeric_tariff_value,
-)
-from .time_utils import (
-    _account_cache_query_boundaries,
-    _as_local,
-    _as_utc,
-    _configured_time_zone,
-    _configured_time_zone_name,
-    _format_account_cache_datetime,
-    _local_date_for_api_datetime,
-    _normalize_api_datetime_key,
-    _parse_api_datetime,
-    _prior_year_tail_boundaries,
-    _provider_tariff_dates_for_local_day,
-    _split_rows_at,
-    _stat_start_datetime,
-    _statistics_query_start,
-    _used_local_dates,
-)
+from .tariff_cache import TariffCache
+from .time_utils import as_local
 
 _LOGGER = logging.getLogger(__name__)
-
-_DNS_FAILURE_MARKERS = (
-    "dns",
-    "getaddrinfo failed",
-    "name or service not known",
-    "name resolution",
-    "nodename nor servname",
-    "temporary failure in name resolution",
-)
-
-
-class KrakenTokenExpired(UpdateFailed):
-    """Raised when the Kraken authentication token is expired or invalid."""
-
-
-class ANWBBaseCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Base coordinator to manage ANWB token and account."""
-
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        logger: logging.Logger,
-        name: str,
-        update_interval: timedelta,
-        auth: AsyncConfigEntryAuth,
-        config_entry: ConfigEntry,
-        tariff_cache: TariffCache | None = None,
-    ) -> None:
-        """Initialize coordinator."""
-        self.config_entry = config_entry
-        super().__init__(
-            hass,
-            logger,
-            name=name,
-            update_interval=update_interval,
-            config_entry=config_entry,
-        )
-        self.auth = auth
-        self.tariff_cache = tariff_cache or TariffCache(
-            None,
-            _configured_time_zone_name(),
-        )
-        self._kraken_token: str | None = None
-        self._account_number: str | None = None
-        self._account_address: str | None = None
-        self.last_successful_update: datetime | None = None
-
-    def _can_use_cached_data_for_dns_failure(self, err: Exception) -> bool:
-        """Return whether a DNS failure can reuse cached data."""
-        if (
-            self.data is None
-            or self.last_successful_update is None
-            or not isinstance(err, UpdateFailed)
-            or not self._is_dns_failure(err)
-        ):
-            return False
-
-        now = dt_util.utcnow()
-        last_success = self.last_successful_update
-        if now.tzinfo is None and last_success.tzinfo is not None:
-            now = now.replace(tzinfo=last_success.tzinfo)
-        elif now.tzinfo is not None and last_success.tzinfo is None:
-            last_success = last_success.replace(tzinfo=now.tzinfo)
-
-        return now - last_success <= timedelta(hours=24)
-
-    @staticmethod
-    def _is_dns_failure(err: Exception) -> bool:
-        """Return whether an exception chain looks like a DNS failure."""
-        current: BaseException | None = err
-        while current is not None:
-            message = str(current).lower()
-            if any(marker in message for marker in _DNS_FAILURE_MARKERS):
-                return True
-            current = current.__cause__ or current.__context__
-        return False
-
-    async def _async_get_kraken_token(self) -> str:
-        """Get or refresh kraken token."""
-        try:
-            access_token = await self.auth.async_get_access_token()
-        except ClientError as err:
-            if getattr(err, "status", None) in (400, 401, 403):
-                raise ConfigEntryAuthFailed("Failed to get access token") from err
-            raise UpdateFailed(f"Network error fetching access token: {err}") from err
-
-        session = self.auth.websession
-        headers = {"Authorization": f"Bearer {access_token}"}
-
-        try:
-            async with session.post(KRAKEN_TOKEN_URL, headers=headers) as resp:
-                if resp.status in (401, 403):
-                    raise ConfigEntryAuthFailed("Failed to get kraken token")
-                resp.raise_for_status()
-                data = await resp.json()
-                return data["accessToken"]
-        except ClientError as err:
-            if getattr(err, "status", None) in (401, 403):
-                raise ConfigEntryAuthFailed("Failed to get kraken token") from err
-            raise UpdateFailed(f"Failed to fetch Kraken token: {err}") from err
-
-    async def _async_get_account_info(self, kraken_token: str) -> dict[str, str]:
-        """Get account number and address."""
-        query = """{
-          viewer {
-            accounts {
-              number
-              ... on AccountType {
-                properties {
-                  address
-                }
-              }
-            }
-          }
-        }"""
-        session = self.auth.websession
-        headers = {
-            "Authorization": f"Bearer {kraken_token}",
-            "Content-Type": "application/json",
-        }
-
-        try:
-            async with session.post(
-                GRAPHQL_URL, json={"query": query, "variables": {}}, headers=headers
-            ) as resp:
-                if resp.status in (401, 403):
-                    raise KrakenTokenExpired(
-                        "Kraken token expired or invalid fetching account number"
-                    )
-                resp.raise_for_status()
-                data = await resp.json()
-                errors = data.get("errors") or []
-                if errors:
-                    if is_auth_error_payload(data):
-                        raise KrakenTokenExpired(
-                            "Kraken token expired or invalid fetching account number"
-                        )
-
-                    messages = [
-                        str(error.get("message"))
-                        for error in errors
-                        if isinstance(error, dict) and error.get("message")
-                    ]
-                    message = "; ".join(messages) if messages else "unknown error"
-                    raise UpdateFailed(f"GraphQL error fetching account number: {message}")
-
-                payload = data.get("data") or {}
-                viewer = payload.get("viewer") or {}
-                accounts = viewer.get("accounts", [])
-                if not accounts:
-                    raise UpdateFailed("No active accounts found")
-
-                account = accounts[0]
-                number = account.get("number", "unknown")
-                address = ""
-                properties = account.get("properties", [])
-                if properties and isinstance(properties, list) and properties[0].get("address"):
-                    address = properties[0]["address"]
-
-                return {"number": number, "address": address}
-        except ClientError as err:
-            if getattr(err, "status", None) in (401, 403):
-                raise KrakenTokenExpired(
-                    "Kraken token expired or invalid fetching account number"
-                ) from err
-            raise UpdateFailed(f"Failed to fetch account number: {err}") from err
-
-    async def _async_fetch_data(
-        self,
-        url: str,
-        kraken_token: str | None,
-    ) -> dict[str, Any]:
-        """Fetch JSON data from API."""
-        session = self.auth.websession
-        headers = {"Authorization": f"Bearer {kraken_token}"} if kraken_token is not None else None
-        try:
-            async with session.get(url, headers=headers) as resp:
-                if resp.status in (401, 403):
-                    if kraken_token is not None:
-                        raise KrakenTokenExpired(
-                            f"Kraken token expired or invalid fetching data from {url}"
-                        )
-                    raise UpdateFailed(f"Public tariff request was unauthorized for {url}")
-                if resp.status == 404:
-                    return {}
-                resp.raise_for_status()
-                return await resp.json()
-        except ClientError as err:
-            if getattr(err, "status", None) in (401, 403):
-                if kraken_token is not None:
-                    raise KrakenTokenExpired(
-                        f"Kraken token expired or invalid fetching data from {url}"
-                    ) from err
-                raise UpdateFailed(f"Public tariff request was unauthorized for {url}") from err
-            raise UpdateFailed(f"Error fetching data from {url}: {err}") from err
-
-    async def _async_fetch_hourly_tariffs(
-        self,
-        commodity: Commodity,
-        local_day: date,
-    ) -> HourlyTariffData:
-        """Fetch one Home Assistant local day of hourly public tariffs."""
-        provider_days = _provider_tariff_dates_for_local_day(local_day)
-        first_day = min(provider_days)
-        # ANWB's hourly endpoint returns null for the last hour of any requested
-        # window, so request one trailing day beyond what is needed.
-        last_day = max(provider_days) + timedelta(days=1)
-        day_start = f"{first_day.isoformat()}T00:00:00.000Z"
-        day_end = f"{last_day.isoformat()}T23:59:59.999Z"
-        url = (
-            "https://api.anwb.nl/energy/energy-services/v2/tarieven/"
-            f"{commodity}?startDate={day_start}&endDate={day_end}&interval=HOUR"
-        )
-        response = await self._async_fetch_data(url, None)
-        return _hourly_tariff_data(response.get("data", []) or [])
-
-    async def _async_fetch_daily_tariffs(
-        self,
-        commodity: Commodity,
-        missing_dates: frozenset[date],
-    ) -> DailyTariffData:
-        """Fetch missing local DAY tariffs below the provider's price limit."""
-        if not missing_dates:
-            return DailyTariffData({}, {})
-
-        provider_days = {
-            provider_day
-            for local_day in missing_dates
-            for provider_day in _provider_tariff_dates_for_local_day(local_day)
-        }
-        # DAY responses omit the start label, so include one leading provider day
-        # and one trailing provider day to ensure full interval coverage.
-        first_day = min(provider_days) - timedelta(days=1)
-        last_day = max(provider_days) + timedelta(days=1)
-        all_in_prices: dict[str, float] = {}
-        market_prices: dict[str, float] = {}
-        while first_day <= last_day:
-            # Include padding in the 190-day window, below the 200-price cap.
-            window_end = min(first_day + timedelta(days=189), last_day)
-            day_start = f"{first_day.isoformat()}T00:00:00.000Z"
-            day_end = f"{window_end.isoformat()}T23:59:59.999Z"
-            url = (
-                "https://api.anwb.nl/energy/energy-services/v2/tarieven/"
-                f"{commodity}?startDate={day_start}&endDate={day_end}&interval=DAY"
-            )
-            response = await self._async_fetch_data(url, None)
-            tariffs = _daily_tariff_data(response.get("data", []) or [])
-            all_in_prices.update(tariffs.all_in_prices)
-            market_prices.update(tariffs.market_prices)
-            if window_end == last_day:
-                break
-            # Overlap boundary labels so each window retains its padding.
-            first_day = window_end - timedelta(days=1)
-
-        return DailyTariffData(all_in_prices, market_prices)
-
-
-class ANWBPricingCoordinator(ANWBBaseCoordinator):
-    """Coordinator to fetch pricing data smartly."""
-
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        auth: AsyncConfigEntryAuth,
-        config_entry: ConfigEntry,
-        tariff_cache: TariffCache | None = None,
-        gas_applicable: Callable[[], bool] | None = None,
-    ) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=f"{DOMAIN}_pricing",
-            update_interval=timedelta(minutes=30),
-            auth=auth,
-            config_entry=config_entry,
-            tariff_cache=tariff_cache,
-        )
-        self._gas_applicable = gas_applicable or (lambda: True)
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        try:
-            data = await self._async_update_data_internal()
-            self.last_successful_update = dt_util.utcnow()
-            return data
-        except Exception as err:
-            if isinstance(err, ConfigEntryAuthFailed):
-                raise
-            if isinstance(err, KrakenTokenExpired):
-                _LOGGER.debug("Kraken token expired, refreshing and retrying")
-                self._kraken_token = None
-                try:
-                    data = await self._async_update_data_internal()
-                    self.last_successful_update = dt_util.utcnow()
-                    return data
-                except Exception as retry_err:
-                    if isinstance(retry_err, ConfigEntryAuthFailed):
-                        raise
-                    if self.data is not None:
-                        _LOGGER.warning(
-                            "Update failed after token refresh, using cached data: %s",
-                            retry_err,
-                        )
-                        return self.data
-                    raise
-
-            if self.data is not None:
-                _LOGGER.warning("Update failed, using cached data: %s", err)
-                return self.data
-            raise
-
-    async def _async_update_data_internal(self) -> dict[str, Any]:
-        if not self._kraken_token:
-            self._kraken_token = await self._async_get_kraken_token()
-
-        if not self._account_number:
-            info = await self._async_get_account_info(self._kraken_token)
-            self._account_number = info["number"]
-            self._account_address = info["address"]
-
-        now = _as_utc(dt_util.utcnow())
-        local_now = _as_local(now)
-        today = local_now.date()
-        tomorrow = today + timedelta(days=1)
-        gas_applicable = self._gas_applicable()
-
-        has_today_electricity = False
-        has_today_market_price = False
-        has_today_gas = False
-        has_tomorrow_electricity = False
-        has_tomorrow_market_price = False
-        has_tomorrow_gas = False
-
-        if self.data:
-            prices = self.data.get("prices_today", {})
-            market_prices = self.data.get("market_prices_today", {})
-            gas_prices = self.data.get("gas_prices_today", {})
-            has_today_electricity = self.tariff_cache.hourly_prices_are_complete(
-                today,
-                prices,
-            )
-            has_today_market_price = self.tariff_cache.hourly_prices_are_complete(
-                today,
-                market_prices,
-            )
-            has_today_gas = self.tariff_cache.hourly_prices_are_complete(
-                today,
-                gas_prices,
-            )
-            has_tomorrow_electricity = self.tariff_cache.hourly_prices_are_complete(
-                tomorrow,
-                prices,
-            )
-            has_tomorrow_market_price = self.tariff_cache.hourly_prices_are_complete(
-                tomorrow,
-                market_prices,
-            )
-            has_tomorrow_gas = self.tariff_cache.hourly_prices_are_complete(
-                tomorrow,
-                gas_prices,
-            )
-
-        fetch_electricity = (
-            not has_today_electricity
-            or not has_today_market_price
-            or (
-                local_now.hour >= 13
-                and (not has_tomorrow_electricity or not has_tomorrow_market_price)
-            )
-        )
-        fetch_gas = gas_applicable and (
-            not has_today_gas or (local_now.hour >= 6 and not has_tomorrow_gas)
-        )
-
-        if not self.data:
-            fetch_electricity = True
-            fetch_gas = gas_applicable
-        elif "market_prices_today" not in self.data:
-            fetch_electricity = True
-
-        if not fetch_electricity and not fetch_gas and self.data:
-            data = dict(self.data)
-            if not gas_applicable:
-                data["gas_prices_today"] = {}
-                data["_raw_gas_price_map"] = {}
-            return data
-
-        price_map = _numeric_tariff_map(self.data.get("_raw_price_map", {}) if self.data else {})
-        market_price_map = _numeric_tariff_map(
-            self.data.get("_raw_market_price_map", {}) if self.data else {}
-        )
-        gas_price_map = (
-            _numeric_tariff_map(self.data.get("_raw_gas_price_map", {}) if self.data else {})
-            if gas_applicable
-            else {}
-        )
-
-        electricity_days = [today] if fetch_electricity else []
-        if fetch_electricity and local_now.hour >= 13:
-            electricity_days.append(tomorrow)
-
-        gas_days = [today] if fetch_gas else []
-        if fetch_gas and local_now.hour >= 6:
-            gas_days.append(tomorrow)
-
-        price_tasks = [
-            self.tariff_cache.async_get_hourly_day(
-                "electricity",
-                local_day,
-                lambda local_day=local_day: self._async_fetch_hourly_tariffs(
-                    "electricity",
-                    local_day,
-                ),
-            )
-            for local_day in electricity_days
-        ]
-        gas_price_tasks = [
-            self.tariff_cache.async_get_hourly_day(
-                "gas",
-                local_day,
-                lambda local_day=local_day: self._async_fetch_hourly_tariffs(
-                    "gas",
-                    local_day,
-                ),
-            )
-            for local_day in gas_days
-        ]
-
-        prices_results, gas_prices_results = await asyncio.gather(
-            asyncio.gather(*price_tasks, return_exceptions=True),
-            asyncio.gather(*gas_price_tasks, return_exceptions=True),
-        )
-
-        for local_day, result in zip(electricity_days, prices_results, strict=True):
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch part of the electricity tariff window: %s",
-                    result,
-                )
-                result = await self.tariff_cache.async_get_cached_hourly_day(
-                    "electricity", local_day
-                )
-            price_map.update(result.all_in_prices)
-            market_price_map.update(result.market_prices)
-
-        for result in gas_prices_results:
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch part of the gas tariff window: %s",
-                    result,
-                )
-                continue
-            gas_price_map.update(result.all_in_prices)
-
-        await self.tariff_cache.async_prune()
-
-        filtered_prices = {
-            k: v
-            for k, v in price_map.items()
-            if _local_date_for_api_datetime(k) in (today, tomorrow)
-        }
-
-        filtered_market_prices = {
-            k: v
-            for k, v in market_price_map.items()
-            if _local_date_for_api_datetime(k) in (today, tomorrow)
-        }
-
-        filtered_gas_prices = {
-            k: v
-            for k, v in gas_price_map.items()
-            if _local_date_for_api_datetime(k) in (today, tomorrow)
-        }
-
-        return {
-            "account_number": self._account_number,
-            "account_address": self._account_address,
-            "prices_today": filtered_prices,
-            "market_prices_today": filtered_market_prices,
-            "gas_prices_today": filtered_gas_prices,
-            "_raw_price_map": price_map,
-            "_raw_market_price_map": market_price_map,
-            "_raw_gas_price_map": gas_price_map,
-        }
 
 
 class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
@@ -628,1027 +65,127 @@ class ANWBConsumptionCoordinator(ANWBBaseCoordinator):
             config_entry=config_entry,
             tariff_cache=tariff_cache,
         )
-        # Last complete Kraken daily costs: (year start, import days, export days).
-        # Closed days do not change, so a transient failure can reuse them.
-        self._kraken_daily_costs: (
-            tuple[date, list[KrakenDailyCost], list[KrakenDailyCost]] | None
-        ) = None
-        # Set once Kraken rejects the labelled query, for this coordinator's life.
-        self._kraken_legacy_query = False
-        self._kraken_label_log = KrakenLabelLog()
+        self.account_cache = AccountCacheClient(
+            self._async_fetch_authenticated,
+            account_number=lambda: self._account_number,
+        )
+        self.kraken_costs = KrakenCostSource(
+            self.kraken,
+            token=lambda: self._kraken_token,
+            account_number=lambda: self._account_number,
+        )
+        self._overview_warnings: dict[str, set[str]] = {}
 
-    async def _async_fetch_kraken_daily_costs(
-        self,
-        direction: Direction,
-        start: date,
-        end_exclusive: date,
-    ) -> list[KrakenDailyCost]:
-        """Fetch Kraken daily costs, falling back to the query without labels."""
-        if not self._kraken_legacy_query:
-            try:
-                days = await self._async_fetch_kraken_pages(
-                    direction, start, end_exclusive, labelled=True
-                )
-            except (ClientResponseError, KrakenSchemaError) as err:
-                if isinstance(err, ClientResponseError) and err.status != 400:
-                    raise
-                if not self._kraken_legacy_query:  # The other direction may race.
-                    self._kraken_legacy_query = True
-                    _LOGGER.warning(
-                        "Kraken rejected the cost label query (%s); export market "
-                        "value is unknown until the integration reloads",
-                        err,
-                    )
-            else:
-                if direction == "GENERATION" and any(day.market_value is None for day in days):
-                    self._kraken_label_log.once(
-                        logging.WARNING,
-                        "Kraken generation days lack a %s line; export market value is unknown",
-                        MARKET_VALUE_LABEL,
-                    )
-                return days
-        return await self._async_fetch_kraken_pages(direction, start, end_exclusive, labelled=False)
+    async def _async_fetch_authenticated(self, url: str) -> dict[str, Any]:
+        return await self._async_fetch_data(url, self._kraken_token)
 
-    async def _async_fetch_kraken_pages(
+    def _cached_data_for(
         self,
-        direction: Direction,
-        start: date,
-        end_exclusive: date,
+        err: Exception,
         *,
-        labelled: bool,
-    ) -> list[KrakenDailyCost]:
-        """Fetch provider-calculated daily electricity costs from Kraken."""
-        time_zone = _configured_time_zone()
-        variables: dict[str, Any] = {
-            "accountNumber": self._account_number,
-            "startAt": datetime.combine(start, time.min, tzinfo=time_zone).isoformat(),
-            "endAt": datetime.combine(end_exclusive, time.min, tzinfo=time_zone).isoformat(),
-            "timezone": _configured_time_zone_name(),
-            "direction": direction,
-            "first": KRAKEN_PAGE_SIZE,
-            "after": None,
-        }
-        headers = {
-            "Authorization": f"Bearer {self._kraken_token}",
-            "Content-Type": "application/json",
-        }
-        query = DAILY_COSTS_QUERY if labelled else LEGACY_DAILY_COSTS_QUERY
-        days: list[KrakenDailyCost] = []
-        for _ in range(KRAKEN_MAX_PAGES):
-            try:
-                async with self.auth.websession.post(
-                    GRAPHQL_URL,
-                    json={"query": query, "variables": dict(variables)},
-                    headers=headers,
-                ) as resp:
-                    status = getattr(resp, "status", getattr(resp, "_status", 200))
-                    if status in (401, 403):
-                        raise KrakenTokenExpired(
-                            f"Kraken token expired or invalid fetching daily costs (HTTP {status})"
-                        )
-                    resp.raise_for_status()
-                    payload = await resp.json()
-            except ClientError as err:
-                status = getattr(err, "status", None)
-                if status in (401, 403):
-                    raise KrakenTokenExpired(
-                        f"Kraken token expired or invalid fetching daily costs (HTTP {status})"
-                    ) from err
-                raise
-            try:
-                page, cursor = parse_daily_costs_page(
-                    payload,
-                    time_zone,
-                    labelled=labelled,
-                    label_log=self._kraken_label_log if labelled else None,
-                )
-            except KrakenAuthError as err:
-                raise KrakenTokenExpired(str(err)) from err
-            days.extend(page)
-            if cursor is None:
-                return days
-            variables["after"] = cursor
-        raise KrakenCostError("Kraken returned more daily pages than expected")
-
-    async def _async_get_kraken_electricity_costs(
-        self,
-        now: datetime,
-        current_month_start: date,
-    ) -> KrakenElectricityCosts | str:
-        """Return Kraken daily costs for this year, or why they are unavailable."""
-        year_start = current_month_start.replace(month=1)
-        end_exclusive = now.date() + timedelta(days=1)
-        results = await asyncio.gather(
-            self._async_fetch_kraken_daily_costs("CONSUMPTION", year_start, end_exclusive),
-            self._async_fetch_kraken_daily_costs("GENERATION", year_start, end_exclusive),
-            return_exceptions=True,
-        )
-        auth_failure = next(
-            (
-                result
-                for result in results
-                if isinstance(result, (KrakenTokenExpired, ConfigEntryAuthFailed))
-            ),
-            None,
-        )
-        if auth_failure is not None:
-            raise auth_failure
-
-        failure = next(
-            (result for result in results if isinstance(result, BaseException)),
-            None,
-        )
-        if failure is None:
-            self._kraken_daily_costs = (year_start, results[0], results[1])
-        elif self._kraken_daily_costs is not None and self._kraken_daily_costs[0] == year_start:
-            _LOGGER.debug(
-                "Kraken cost statistics unavailable, reusing the last result: %s",
-                failure,
-            )
+        after_token_refresh: bool,
+    ) -> dict[str, Any] | None:
+        """Keep the last data only through a short DNS outage."""
+        if self.data is None or not may_reuse_data_after(
+            err, self.last_successful_update, dt_util.utcnow()
+        ):
+            return None
+        if after_token_refresh:
+            _LOGGER.warning("DNS failure after token refresh, using cached data: %s", err)
         else:
-            _LOGGER.debug(
-                "Kraken cost statistics unavailable, using calculated costs: %s",
-                failure,
-            )
-            return "fetch_failed"
-
-        _, import_days, export_days = self._kraken_daily_costs
-        costs = build_electricity_costs(
-            import_days,
-            export_days,
-            year_start=year_start,
-            current_month_start=current_month_start,
-        )
-        return costs if costs is not None else "closed_days_incomplete"
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch data from ANWB API."""
-        try:
-            data = await self._async_update_data_internal()
-            self.last_successful_update = dt_util.utcnow()
-            return data
-        except Exception as err:
-            if isinstance(err, ConfigEntryAuthFailed):
-                raise
-            if isinstance(err, KrakenTokenExpired):
-                _LOGGER.debug("Kraken token expired, refreshing and retrying")
-                self._kraken_token = None
-                try:
-                    data = await self._async_update_data_internal()
-                    self.last_successful_update = dt_util.utcnow()
-                    return data
-                except Exception as retry_err:
-                    if isinstance(retry_err, ConfigEntryAuthFailed):
-                        raise
-                    if self._can_use_cached_data_for_dns_failure(retry_err):
-                        _LOGGER.warning(
-                            "DNS failure after token refresh, using cached data: %s",
-                            retry_err,
-                        )
-                        return self.data
-                    raise
-
-            if self._can_use_cached_data_for_dns_failure(err):
-                _LOGGER.warning("DNS failure, using cached data: %s", err)
-                return self.data
-            raise
+            _LOGGER.warning("DNS failure, using cached data: %s", err)
+        return self.data
 
     async def _async_update_data_internal(self) -> dict[str, Any]:
-        if not self._kraken_token:
-            self._kraken_token = await self._async_get_kraken_token()
+        await self._async_ensure_account()
+        period = RefreshPeriod.at(as_local(dt_util.utcnow()))
+        previous: Mapping[str, Any] = self.data if isinstance(self.data, dict) else {}
 
-        if not self._account_number:
-            info = await self._async_get_account_info(self._kraken_token)
-            self._account_number = info["number"]
-            self._account_address = info["address"]
-
-        now = _as_local(dt_util.utcnow())
-        monthly_period_start = now.replace(
-            day=1,
-            hour=0,
-            minute=0,
-            second=0,
-            microsecond=0,
-        ).isoformat()
-        yearly_period_start = now.replace(
-            month=1,
-            day=1,
-            hour=0,
-            minute=0,
-            second=0,
-            microsecond=0,
-        ).isoformat()
-        previous_data = self.data if isinstance(self.data, dict) else {}
-        same_month_as_previous = previous_data.get("monthly_period_start") == monthly_period_start
-        same_year_as_previous = previous_data.get("yearly_period_start") == yearly_period_start
-        start, end, c_start = _account_cache_query_boundaries(now)
-        hourly_start = _statistics_query_start(now)
-        month_start_utc = _parse_api_datetime(start)
-        last_day = calendar.monthrange(now.year, now.month)[1]
-
-        url_import = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/electricity/cache"
-            f"?startDate={hourly_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=HOUR"
+        imports, exports = await async_fetch_electricity(self.account_cache, period)
+        # After the usage requests, which have proven that the token is valid.
+        overview = await async_fetch_account_overview(
+            self._async_fetch_authenticated,
+            self._account_number,
+            previous=AccountOverview.from_data(previous),
+            warned=self._overview_warnings,
+            now=period.now,
         )
-        url_export = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/production/cache"
-            f"?startDate={hourly_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=HOUR"
-        )
-        url_import_year = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/electricity/cache"
-            f"?startDate={c_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=MONTH"
-        )
-        url_export_year = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/production/cache"
-            f"?startDate={c_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=MONTH"
-        )
-        url_import_daily = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/electricity/cache"
-            f"?startDate={c_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=DAY"
-        )
-        url_export_daily = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/production/cache"
-            f"?startDate={c_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=DAY"
-        )
-        url_import_gas = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/gas/cache"
-            f"?startDate={hourly_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=HOUR"
-        )
-        url_import_gas_year = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/gas/cache"
-            f"?startDate={c_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=MONTH"
-        )
-        url_import_gas_daily = (
-            "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-            f"{self._account_number}/gas/cache"
-            f"?startDate={c_start}&endDate={end}"
-            f"&contractStartDate={c_start}&interval=DAY"
+        gas, has_gas = await async_fetch_gas(self.account_cache, period, previous)
+        imports, exports, gas = await self._async_add_prior_year_tail(
+            period, imports, exports, gas, has_gas
         )
 
-        import_tasks = [
-            self._async_fetch_data(url_import, self._kraken_token),
-            self._async_fetch_data(url_export, self._kraken_token),
-            self._async_fetch_data(url_import_year, self._kraken_token),
-            self._async_fetch_data(url_export_year, self._kraken_token),
-        ]
-        electricity_result_labels = ["import_year", "export_year"]
-        if now.month > 1:
-            import_tasks.extend(
-                (
-                    self._async_fetch_data(url_import_daily, self._kraken_token),
-                    self._async_fetch_data(url_export_daily, self._kraken_token),
-                )
-            )
-            electricity_result_labels.extend(("import_daily", "export_daily"))
-
-        electricity_results = await asyncio.gather(*import_tasks, return_exceptions=True)
-        for result in electricity_results[:2]:
-            if not isinstance(result, Exception):
-                continue
-            if isinstance(result, KrakenTokenExpired):
-                raise result
-            _LOGGER.error("Failed to fetch current-month electricity data: %s", result)
-            raise UpdateFailed(f"Electricity fetch failed: {result}") from result
-
-        res_import = electricity_results[0]
-        res_export = electricity_results[1]
-        import_year_fetch_succeeded = not isinstance(electricity_results[2], Exception)
-        export_year_fetch_succeeded = not isinstance(electricity_results[3], Exception)
-        import_daily_fetch_succeeded = now.month == 1
-        export_daily_fetch_succeeded = now.month == 1
-        res_import_year: dict[str, Any] = {}
-        res_export_year: dict[str, Any] = {}
-        res_import_daily: dict[str, Any] = {}
-        res_export_daily: dict[str, Any] = {}
-        for result, label in zip(
-            electricity_results[2:],
-            electricity_result_labels,
-            strict=True,
-        ):
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch year-to-date electricity %s data: %s",
-                    label.replace("_", " "),
-                    result,
-                )
-            elif label == "import_year":
-                res_import_year = result
-            elif label == "export_year":
-                res_export_year = result
-            elif label == "import_daily":
-                res_import_daily = result
-                import_daily_fetch_succeeded = True
-            else:
-                res_export_daily = result
-                export_daily_fetch_succeeded = True
-
-        gas_tasks = [
-            self._async_fetch_data(url_import_gas, self._kraken_token),
-            self._async_fetch_data(url_import_gas_year, self._kraken_token),
-        ]
-        res_import_gas: dict[str, Any] = {}
-        res_import_gas_year: dict[str, Any] = {}
-        res_import_gas_daily: dict[str, Any] = {}
-        gas_results = await asyncio.gather(*gas_tasks, return_exceptions=True)
-        gas_hourly_fetch_succeeded = not isinstance(gas_results[0], Exception)
-        gas_yearly_fetch_succeeded = not isinstance(gas_results[1], Exception)
-        for index, result in enumerate(gas_results):
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch gas data, continuing without that response: %s",
-                    result,
-                )
-            elif index == 0:
-                res_import_gas = result
-            else:
-                res_import_gas_year = result
-
-        inferred_has_gas = bool(
-            _split_rows_at(res_import_gas.get("data") or [], month_start_utc)[1]
-            or res_import_gas_year.get("data")
+        tariffs = await async_load_consumption_tariffs(
+            self.tariff_cache,
+            self.tariffs,
+            required_tariff_days(imports, exports, gas, has_gas, period),
         )
-
-        previous_has_gas = bool(isinstance(self.data, dict) and self.data.get("has_gas") is True)
-        gas_caches_are_definitively_empty = (
-            gas_hourly_fetch_succeeded and gas_yearly_fetch_succeeded and not inferred_has_gas
-        )
-        retain_previous_has_gas = previous_has_gas and (
-            not gas_caches_are_definitively_empty
-            or same_year_as_previous
-            or "yearly_period_start" not in previous_data
-        )
-        has_gas = inferred_has_gas or retain_previous_has_gas
-
-        gas_daily_fetch_succeeded = now.month == 1 or not has_gas
-        if now.month > 1 and has_gas:
-            try:
-                res_import_gas_daily = await self._async_fetch_data(
-                    url_import_gas_daily,
-                    self._kraken_token,
-                )
-                gas_daily_fetch_succeeded = True
-            except Exception as result:
-                if isinstance(result, KrakenTokenExpired):
-                    raise
-                _LOGGER.warning(
-                    "Failed to fetch gas daily data, continuing without that response: %s",
-                    result,
-                )
-
-        # The hourly queries start before the month so statistics can pick up
-        # the late-arriving last day of the prior month. Sensors only ever see
-        # the current-month rows.
-        import_tail, import_data = _split_rows_at(res_import.get("data", []) or [], month_start_utc)
-        export_tail, export_data = _split_rows_at(res_export.get("data", []) or [], month_start_utc)
-        import_year_data = (
-            res_import_year.get("data", []) or [] if import_year_fetch_succeeded else []
-        )
-        export_year_data = (
-            res_export_year.get("data", []) or [] if export_year_fetch_succeeded else []
-        )
-        import_daily_data = (
-            res_import_daily.get("data", []) or [] if import_daily_fetch_succeeded else []
-        )
-        export_daily_data = (
-            res_export_daily.get("data", []) or [] if export_daily_fetch_succeeded else []
-        )
-        gas_tail, gas_data = _split_rows_at(
-            res_import_gas.get("data", []) or [] if gas_hourly_fetch_succeeded else [],
-            month_start_utc,
-        )
-        gas_year_data = (
-            res_import_gas_year.get("data", []) or [] if gas_yearly_fetch_succeeded else []
-        )
-        gas_daily_data = (
-            res_import_gas_daily.get("data", []) or [] if gas_daily_fetch_succeeded else []
-        )
-
-        current_month_start = now.date().replace(day=1)
-        # Prior-month rows only feed the statistics import. Their tariff days
-        # join the same fetch; price maps are only read by row timestamp.
-        prior_year_tail = await self._async_fetch_prior_year_tail(now, has_gas, month_start_utc)
-        import_tail = prior_year_tail["electricity"] + import_tail
-        export_tail = prior_year_tail["production"] + export_tail
-        gas_tail = prior_year_tail["gas"] + gas_tail if has_gas else []
-        electricity_hourly_days = _used_local_dates(import_tail + import_data)
-        electricity_hourly_days.update(_used_local_dates(export_tail + export_data))
-        gas_hourly_days = _used_local_dates(gas_tail + gas_data) if has_gas else set()
-
-        electricity_daily_dates: set[date] = set()
-        gas_daily_dates: set[date] = set()
-        if now.month > 1:
-            if import_daily_fetch_succeeded:
-                electricity_daily_dates.update(
-                    _used_local_dates(
-                        _closed_prior_month_data(
-                            import_daily_data,
-                            current_month_start,
-                        )
-                    )
-                )
-            if export_daily_fetch_succeeded:
-                electricity_daily_dates.update(
-                    _used_local_dates(
-                        _closed_prior_month_data(
-                            export_daily_data,
-                            current_month_start,
-                        )
-                    )
-                )
-            if has_gas and gas_daily_fetch_succeeded:
-                gas_daily_dates.update(
-                    _used_local_dates(
-                        _closed_prior_month_data(
-                            gas_daily_data,
-                            current_month_start,
-                        )
-                    )
-                )
-
-        price_tasks = [
-            self.tariff_cache.async_get_hourly_day(
-                "electricity",
-                local_day,
-                lambda local_day=local_day: self._async_fetch_hourly_tariffs(
-                    "electricity",
-                    local_day,
-                ),
-            )
-            for local_day in sorted(electricity_hourly_days)
-        ]
-        gas_price_tasks = [
-            self.tariff_cache.async_get_hourly_day(
-                "gas",
-                local_day,
-                lambda local_day=local_day: self._async_fetch_hourly_tariffs(
-                    "gas",
-                    local_day,
-                ),
-            )
-            for local_day in sorted(gas_hourly_days)
-        ]
-
-        daily_tariff_kinds: list[Commodity] = []
-        daily_tariff_tasks = []
-        if electricity_daily_dates:
-            daily_tariff_kinds.append("electricity")
-            daily_tariff_tasks.append(
-                self.tariff_cache.async_get_daily_tariffs(
-                    "electricity",
-                    electricity_daily_dates,
-                    lambda missing_dates: self._async_fetch_daily_tariffs(
-                        "electricity",
-                        missing_dates,
-                    ),
-                )
-            )
-        if gas_daily_dates:
-            daily_tariff_kinds.append("gas")
-            daily_tariff_tasks.append(
-                self.tariff_cache.async_get_daily_tariffs(
-                    "gas",
-                    gas_daily_dates,
-                    lambda missing_dates: self._async_fetch_daily_tariffs(
-                        "gas",
-                        missing_dates,
-                    ),
-                )
-            )
-
-        (
-            prices_results,
-            gas_prices_results,
-            daily_tariff_results,
-        ) = await asyncio.gather(
-            asyncio.gather(*price_tasks, return_exceptions=True),
-            asyncio.gather(*gas_price_tasks, return_exceptions=True),
-            asyncio.gather(*daily_tariff_tasks, return_exceptions=True),
-        )
-
-        price_map: dict[str, float] = {}
-        market_price_map: dict[str, float] = {}
-        for local_day, result in zip(sorted(electricity_hourly_days), prices_results, strict=True):
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch part of the electricity tariff window: %s",
-                    result,
-                )
-                result = await self.tariff_cache.async_get_cached_hourly_day(
-                    "electricity", local_day
-                )
-            price_map.update(result.all_in_prices)
-            market_price_map.update(result.market_prices)
-
-        gas_price_map: dict[str, float] = {}
-        for result in gas_prices_results:
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch part of the gas tariff window: %s",
-                    result,
-                )
-                continue
-            gas_price_map.update(result.all_in_prices)
-
-        daily_electricity_price_map: dict[str, float] = {}
-        daily_electricity_market_price_map: dict[str, float] = {}
-        daily_gas_price_map: dict[str, float] = {}
-        electricity_daily_tariff_succeeded = not electricity_daily_dates
-        gas_daily_tariff_succeeded = not gas_daily_dates
-        for kind, result in zip(
-            daily_tariff_kinds,
-            daily_tariff_results,
-            strict=True,
-        ):
-            if isinstance(result, Exception):
-                if isinstance(result, KrakenTokenExpired):
-                    raise result
-                _LOGGER.warning(
-                    "Failed to fetch year-to-date %s daily tariffs: %s",
-                    kind,
-                    result,
-                )
-                required_dates = (
-                    electricity_daily_dates if kind == "electricity" else gas_daily_dates
-                )
-                cached_tariffs = await self.tariff_cache.async_get_cached_daily_tariffs(
-                    kind,
-                    required_dates,
-                )
-                if kind == "electricity":
-                    daily_electricity_price_map = dict(cached_tariffs.all_in_prices)
-                    daily_electricity_market_price_map = dict(cached_tariffs.market_prices)
-                else:
-                    daily_gas_price_map = dict(cached_tariffs.all_in_prices)
-                continue
-
-            if kind == "electricity":
-                daily_electricity_price_map = dict(result.all_in_prices)
-                daily_electricity_market_price_map = dict(result.market_prices)
-                electricity_daily_tariff_succeeded = True
-            else:
-                daily_gas_price_map = dict(result.all_in_prices)
-                gas_daily_tariff_succeeded = True
-
-        export_price_map = _build_export_price_map(
-            price_map,
-            market_price_map,
-        )
-        daily_export_price_map = _build_daily_export_price_map(
-            daily_electricity_price_map,
-            daily_electricity_market_price_map,
-        )
-
         await self.tariff_cache.async_prune()
 
-        reuse_cached_import_year = (
-            same_year_as_previous
-            and previous_data.get("electricity_import_year_to_date") is not None
-            and (
-                not import_year_fetch_succeeded
-                or (
-                    not import_year_data
-                    and previous_data.get("electricity_import_year_to_date") != 0
-                )
-            )
+        provider_result = await self.kraken_costs.async_get_electricity_costs(
+            period.now, period.current_month_start
         )
-        reuse_cached_export_year = (
-            same_year_as_previous
-            and previous_data.get("electricity_export_year_to_date") is not None
-            and (
-                not export_year_fetch_succeeded
-                or (
-                    not export_year_data
-                    and previous_data.get("electricity_export_year_to_date") != 0
-                )
-            )
+        electricity = summarize_electricity(
+            imports, exports, tariffs, provider_result, previous, period
         )
-        reuse_cached_gas_month = (
-            has_gas
-            and same_month_as_previous
-            and previous_data.get("gas_month_data_available") is not False
-            and previous_data.get("gas_month_to_date") is not None
-            and (
-                not gas_hourly_fetch_succeeded
-                or (
-                    not gas_data
-                    and (
-                        previous_data.get("gas_month_to_date") != 0
-                        or previous_data.get("gas_fixed_cost_source")
-                        in {"account_cache", "hardcoded_fallback"}
-                    )
-                )
-            )
-        )
-        reuse_cached_gas_year = (
-            has_gas
-            and same_year_as_previous
-            and previous_data.get("gas_year_data_available") is not False
-            and previous_data.get("gas_year_to_date") is not None
-            and (
-                not gas_yearly_fetch_succeeded
-                or (not gas_year_data and previous_data.get("gas_year_to_date") != 0)
-            )
-        )
+        gas_summary = summarize_gas(gas, has_gas, tariffs, previous, period)
 
-        import_usage = sum(data.get("usage", 0.0) for data in import_data)
-        export_usage = sum(data.get("usage", 0.0) for data in export_data)
-        import_rows = _MeterRows(
-            import_data,
-            import_year_data,
-            import_daily_data,
-            import_year_fetch_succeeded and not reuse_cached_import_year,
-            import_daily_fetch_succeeded,
-        )
-        export_rows = _MeterRows(
-            export_data,
-            export_year_data,
-            export_daily_data,
-            export_year_fetch_succeeded and not reuse_cached_export_year,
-            export_daily_fetch_succeeded,
-        )
-
-        # Prefer the amounts Kraken calculates (the figures shown in the ANWB
-        # app): they price every hour, include the provider's net-metering and
-        # real fixed charges, and switch to market-price export automatically.
-        # Intervals after the last covered day keep the hourly calculation.
-        provider_result = await self._async_get_kraken_electricity_costs(now, current_month_start)
-        provider_costs: _ProviderElectricityCosts | None = None
-        if isinstance(provider_result, str):
-            provider_costs_status = provider_result
-        else:
-            provider_split = _provider_electricity_costs(
-                provider_result,
-                import_data=import_data,
-                export_data=export_data,
-                import_year_data=import_rows.authoritative_monthly,
-                export_year_data=export_rows.authoritative_monthly,
-                price_map=price_map,
-                export_price_map=export_price_map,
-                market_price_map=market_price_map,
-                current_month_start=current_month_start,
-            )
-            if isinstance(provider_split, str):
-                provider_costs_status = provider_split
-                _LOGGER.debug(
-                    "Kraken cost statistics rejected (%s), using calculated costs",
-                    provider_split,
-                )
-            else:
-                provider_costs = provider_split
-                provider_costs_status = "ok"
-
-        amounts = functools.partial(
-            _electricity_amounts,
-            current_month_start=current_month_start,
-            daily_tariff_succeeded=electricity_daily_tariff_succeeded,
-        )
-        imports = amounts(
-            import_rows,
-            price_map,
-            daily_electricity_price_map,
-            provider_costs.import_cost if provider_costs else None,
-        )
-        export_credit = amounts(
-            export_rows,
-            export_price_map,
-            daily_export_price_map,
-            provider_costs.export_credit if provider_costs else None,
-        )
-        export_market = amounts(
-            export_rows,
-            market_price_map,
-            daily_electricity_market_price_map,
-            provider_costs.export_market_value if provider_costs else None,
-        )
-        import_cost = imports.month
-        export_cost = export_credit.month
-        if not has_gas:
-            gas_usage = 0.0
-            gas_cost = 0.0
-            gas_tariff_coverage = {
-                "complete": True,
-                "required_intervals": 0,
-                "matched_intervals": 0,
-                "missing_intervals_count": 0,
-                "missing_intervals": [],
-            }
-            gas_month_data_available = True
-        elif reuse_cached_gas_month:
-            gas_usage = previous_data["gas_month_to_date"]
-            gas_cost = previous_data.get("gas_month_to_date_cost")
-            gas_tariff_coverage = previous_data.get(
-                "gas_tariff_coverage",
-                {
-                    "complete": gas_cost is not None,
-                    "required_intervals": 0,
-                    "matched_intervals": 0,
-                    "missing_intervals_count": 0,
-                    "missing_intervals": [],
-                },
-            )
-            gas_month_data_available = True
-        elif gas_hourly_fetch_succeeded:
-            gas_usage, gas_cost, gas_tariff_coverage = _usage_and_variable_cost(
-                gas_data, gas_price_map
-            )
-            gas_cost, gas_tariff_coverage = _reconcile_current_month_variable_cost(
-                gas_usage,
-                gas_cost,
-                gas_tariff_coverage,
-                gas_year_data,
-                current_month_start,
-            )
-            gas_month_data_available = True
-        else:
-            gas_usage = None
-            gas_cost = None
-            gas_tariff_coverage = {
-                "complete": False,
-                "required_intervals": 0,
-                "matched_intervals": 0,
-                "missing_intervals_count": 0,
-                "missing_intervals": [],
-                "reason": "gas_usage_unavailable",
-            }
-            gas_month_data_available = False
-
-        api_vaste_kosten = sum_account_cache_fixed_costs(import_data) or 0.0
-
-        if now.month == 1:
-            yearly_import_usage = import_usage
-        elif reuse_cached_import_year:
-            yearly_import_usage = previous_data["electricity_import_year_to_date"]
-        elif import_year_fetch_succeeded:
-            yearly_import_usage = sum(data.get("usage", 0.0) for data in import_year_data)
-        else:
-            yearly_import_usage = None
-
-        if now.month == 1:
-            yearly_export_usage = export_usage
-        elif reuse_cached_export_year:
-            yearly_export_usage = previous_data["electricity_export_year_to_date"]
-        elif export_year_fetch_succeeded:
-            yearly_export_usage = sum(data.get("usage", 0.0) for data in export_year_data)
-        else:
-            yearly_export_usage = None
-
-        api_vaste_kosten_gas = sum_account_cache_fixed_costs(gas_data) or 0.0
-
-        if not has_gas:
-            yearly_gas_usage = 0.0
-            yearly_gas_cost = 0.0
-            yearly_gas_tariff_coverage = {
-                "complete": True,
-                "required_intervals": 0,
-                "matched_intervals": 0,
-                "missing_intervals_count": 0,
-                "missing_intervals": [],
-            }
-            gas_year_data_available = True
-        else:
-            if now.month == 1:
-                yearly_gas_usage = gas_usage
-                gas_year_data_available = gas_month_data_available
-            elif reuse_cached_gas_year:
-                yearly_gas_usage = previous_data["gas_year_to_date"]
-                gas_year_data_available = True
-            elif gas_yearly_fetch_succeeded:
-                yearly_gas_usage = sum(data.get("usage", 0.0) for data in gas_year_data)
-                gas_year_data_available = True
-            else:
-                yearly_gas_usage = None
-                gas_year_data_available = False
-
-            (
-                yearly_gas_cost,
-                yearly_gas_tariff_coverage,
-            ) = _year_to_date_variable_cost(
-                gas_year_data,
-                gas_daily_data,
-                gas_cost,
-                gas_tariff_coverage,
-                daily_gas_price_map,
-                current_month_start,
-                authoritative_fetch_succeeded=(
-                    gas_yearly_fetch_succeeded and not reuse_cached_gas_year
-                ),
-                daily_fetch_succeeded=gas_daily_fetch_succeeded,
-                daily_tariff_succeeded=gas_daily_tariff_succeeded,
-            )
-
-        if provider_costs is not None:
-            total_fixed_costs = provider_costs.fixed_cost
-            electricity_fixed_cost_source = "kraken_statistics"
-        elif abs(api_vaste_kosten) > 0.01:
-            total_fixed_costs = api_vaste_kosten
-            electricity_fixed_cost_source = "account_cache"
-        else:
-            fraction = now.day / float(last_day)
-            total_fixed_costs = (
-                (VASTE_LEVERINGSKOSTEN * fraction)
-                + (NETBEHEERKOSTEN * fraction)
-                + (VERMINDERING_ENERGIEBELASTING * fraction)
-            )
-            electricity_fixed_cost_source = "hardcoded_fallback"
-
-        if not has_gas:
-            total_fixed_costs_gas = 0.0
-            gas_fixed_cost_source = "not_applicable"
-        elif reuse_cached_gas_month:
-            total_fixed_costs_gas = previous_data.get("gas_month_to_date_fixed_cost")
-            gas_fixed_cost_source = previous_data.get("gas_fixed_cost_source", "unavailable")
-        elif not gas_hourly_fetch_succeeded:
-            total_fixed_costs_gas = None
-            gas_fixed_cost_source = "unavailable"
-        elif not gas_data:
-            total_fixed_costs_gas = None
-            gas_fixed_cost_source = "unavailable"
-        elif abs(api_vaste_kosten_gas) > 0.01:
-            total_fixed_costs_gas = api_vaste_kosten_gas
-            gas_fixed_cost_source = "account_cache"
-        else:
-            fraction_gas = now.day / float(last_day)
-            total_fixed_costs_gas = (
-                (VASTE_LEVERINGSKOSTEN_GAS * fraction_gas)
-                + (NETBEHEERKOSTEN_GAS * fraction_gas)
-                + (VERMINDERING_ENERGIEBELASTING_GAS * fraction_gas)
-            )
-            gas_fixed_cost_source = "hardcoded_fallback"
-
-        total_cost = (
-            import_cost - export_cost + total_fixed_costs
-            if import_cost is not None and export_cost is not None
-            else None
-        )
-        if reuse_cached_gas_month:
-            total_cost_gas = previous_data.get("gas_month_to_date_total_cost")
-        else:
-            total_cost_gas = (
-                gas_cost + total_fixed_costs_gas
-                if gas_cost is not None and total_fixed_costs_gas is not None
-                else None
-            )
-
-        await self._insert_statistics(
-            import_tail + import_data,
-            export_tail + export_data,
-            price_map,
-            gas_tail + gas_data,
-            gas_price_map,
-            export_price_map=export_price_map,
-            skip_missing_tariff_before=month_start_utc,
-        )
+        await self._async_import_statistics(imports, exports, gas, tariffs, period)
 
         return {
-            "electricity_import_month_to_date": import_usage,
-            "electricity_import_month_to_date_cost": import_cost,
-            "electricity_export_month_to_date": export_usage,
-            "electricity_export_month_to_date_credit": export_cost,
-            "electricity_import_year_to_date": yearly_import_usage,
-            "electricity_import_year_to_date_cost": imports.year,
-            "electricity_export_year_to_date": yearly_export_usage,
-            "electricity_export_year_to_date_credit": export_credit.year,
-            "electricity_month_to_date_fixed_cost": total_fixed_costs,
-            "electricity_month_to_date_total_cost": total_cost,
-            "electricity_import_tariff_coverage": imports.month_coverage,
-            "electricity_export_tariff_coverage": export_credit.month_coverage,
-            "electricity_import_year_to_date_tariff_coverage": imports.year_coverage,
-            "electricity_export_year_to_date_tariff_coverage": (export_credit.year_coverage),
-            "electricity_fixed_cost_source": electricity_fixed_cost_source,
-            "electricity_export_month_to_date_market_value": export_market.month,
-            "electricity_export_year_to_date_market_value": export_market.year,
-            "electricity_export_market_value_tariff_coverage": (export_market.month_coverage),
-            "electricity_export_year_to_date_market_value_tariff_coverage": (
-                export_market.year_coverage
-            ),
-            "electricity_export_month_to_date_credit_breakdown": (
-                provider_costs.export_month_breakdown.as_attributes()
-                if provider_costs is not None and export_cost is not None
-                else None
-            ),
-            "electricity_export_year_to_date_credit_breakdown": (
-                provider_costs.export_year_breakdown.as_attributes()
-                if provider_costs is not None and export_credit.year is not None
-                else None
-            ),
-            "export_price_basis": ("market" if now >= NET_METERING_END_DATE else "all_in"),
-            "gas_month_to_date": gas_usage,
-            "gas_month_to_date_cost": gas_cost,
-            "gas_year_to_date": yearly_gas_usage,
-            "gas_year_to_date_cost": yearly_gas_cost,
-            "gas_month_to_date_fixed_cost": total_fixed_costs_gas,
-            "gas_month_to_date_total_cost": total_cost_gas,
-            "gas_tariff_coverage": gas_tariff_coverage,
-            "gas_year_to_date_tariff_coverage": yearly_gas_tariff_coverage,
-            "gas_fixed_cost_source": gas_fixed_cost_source,
-            "gas_month_data_available": gas_month_data_available,
-            "gas_year_data_available": gas_year_data_available,
-            "has_gas": has_gas,
-            "import_usage": import_usage,
-            "import_cost": import_cost,
-            "export_usage": export_usage,
-            "export_cost": export_cost,
-            "gas_usage": gas_usage,
-            "gas_cost": gas_cost,
-            "yearly_import_usage": yearly_import_usage,
-            "yearly_export_usage": yearly_export_usage,
-            "yearly_gas_usage": yearly_gas_usage,
-            "fixed_cost": total_fixed_costs,
-            "fixed_cost_gas": total_fixed_costs_gas,
-            "total_cost": total_cost,
-            "total_cost_gas": total_cost_gas,
-            "monthly_period_start": monthly_period_start,
-            "yearly_period_start": yearly_period_start,
-            "year_to_date_cost_calculation_method": ("daily_closed_months_hourly_current_month"),
-            "electricity_year_to_date_cost_calculation_method": (
-                "kraken_daily_statistics_hourly_tail"
-                if provider_costs is not None
-                else "daily_closed_months_hourly_current_month"
-            ),
-            "electricity_cost_source": (
-                "kraken_statistics" if provider_costs is not None else "calculated"
-            ),
-            "electricity_provider_costs_status": provider_costs_status,
-            "electricity_provider_costs_through": (
-                provider_costs.covered_through.isoformat()
-                if provider_costs is not None and provider_costs.covered_through is not None
-                else None
-            ),
+            **electricity.as_data(),
+            **gas_summary.as_data(),
+            **asdict(overview),
+            "monthly_period_start": period.monthly_period_start,
+            "yearly_period_start": period.yearly_period_start,
+            "year_to_date_cost_calculation_method": "daily_closed_months_hourly_current_month",
             "account_number": self._account_number,
-            "account_address": getattr(self, "_account_address", None),
+            "account_address": self._account_address,
         }
 
-    async def _async_fetch_prior_year_tail(
+    async def _async_add_prior_year_tail(
         self,
-        now: datetime,
+        period: RefreshPeriod,
+        imports: MeterReadings,
+        exports: MeterReadings,
+        gas: MeterReadings,
         has_gas: bool,
-        month_start: datetime,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Fetch the last days of December for statistics, early in January.
-
-        A query that starts before 1 January is unverified against the ANWB
-        API, so it is kept apart from the queries the sensors rely on. A
-        failure or an empty answer only leaves those days out of the statistics.
-        """
-        tail: dict[str, list[dict[str, Any]]] = {"electricity": [], "production": [], "gas": []}
-        boundaries = _prior_year_tail_boundaries(now)
-        if boundaries is None:
-            return tail
-        start, end, contract_start = boundaries
-        kinds = ["electricity", "production", *(["gas"] if has_gas else [])]
-        results = await asyncio.gather(
-            *(
-                self._async_fetch_data(
-                    "https://api.anwb.nl/energy/energy-services/v1/accounts/"
-                    f"{self._account_number}/{kind}/cache"
-                    f"?startDate={start}&endDate={end}"
-                    f"&contractStartDate={contract_start}&interval=HOUR",
-                    self._kraken_token,
-                )
-                for kind in kinds
-            ),
-            return_exceptions=True,
+    ) -> tuple[MeterReadings, MeterReadings, MeterReadings]:
+        """Add December rows to the statistics-only tail, early in January."""
+        earlier = await async_fetch_prior_year_tail(
+            self.account_cache, period.now, has_gas, period.month_start
         )
-        for kind, result in zip(kinds, results, strict=True):
-            if isinstance(result, Exception):
-                # Also for a rejected token: the regular queries already
-                # proved the token, and this request must never fail the update.
-                _LOGGER.warning("Failed to fetch December %s statistics rows: %s", kind, result)
-                continue
-            tail[kind] = _split_rows_at(result.get("data", []) or [], month_start)[0]
-        return tail
+        return (
+            imports.with_earlier_tail(earlier["electricity"]),
+            exports.with_earlier_tail(earlier["production"]),
+            gas.with_earlier_tail(earlier["gas"]) if has_gas else replace(gas, tail=[]),
+        )
+
+    async def _async_import_statistics(
+        self,
+        imports: MeterReadings,
+        exports: MeterReadings,
+        gas: MeterReadings,
+        tariffs: ConsumptionTariffs,
+        period: RefreshPeriod,
+    ) -> None:
+        await self._insert_statistics(
+            imports.hourly,
+            exports.hourly,
+            tariffs.hourly.electricity,
+            gas.hourly,
+            tariffs.hourly.gas,
+            export_price_map=tariffs.export,
+            skip_missing_tariff_before=period.month_start,
+        )
 
     async def _insert_statistics(
         self,
-        import_data: list,
-        export_data: list,
-        price_map: dict,
-        gas_data: list,
-        gas_price_map: dict,
+        import_data: list[Row],
+        export_data: list[Row],
+        price_map: dict[str, float],
+        gas_data: list[Row],
+        gas_price_map: dict[str, float],
         export_price_map: dict[str, float],
         skip_missing_tariff_before: datetime | None = None,
     ) -> None:
@@ -1684,55 +221,4 @@ __all__ = [
     "ANWBEnergieAccountData",
     "ANWBPricingCoordinator",
     "KrakenTokenExpired",
-    "NET_METERING_END_DATE",
-    "StatisticData",
-    "StatisticMeanType",
-    "StatisticMetaData",
-    "_MeterRows",
-    "_PeriodAmounts",
-    "_ProviderElectricityCosts",
-    "async_add_external_statistics",
-    "get_instance",
-    "get_last_statistics",
-    "statistics_during_period",
-    "_USAGE_RECONCILIATION_ABS_TOLERANCE",
-    "_USAGE_RECONCILIATION_REL_TOLERANCE",
-    "_account_cache_query_boundaries",
-    "_prior_year_tail_boundaries",
-    "_split_rows_at",
-    "_statistics_query_start",
-    "_as_local",
-    "_as_utc",
-    "_build_daily_export_price_map",
-    "_build_export_price_map",
-    "_cache_usage_per_closed_month",
-    "_closed_prior_month_data",
-    "_combine_tariff_coverage",
-    "_configured_time_zone",
-    "_configured_time_zone_name",
-    "_daily_tariff_data",
-    "_daily_tariff_map",
-    "_daily_usage_and_variable_cost",
-    "_electricity_amounts",
-    "_format_account_cache_datetime",
-    "_hourly_tariff_data",
-    "_is_post_cutoff_daily",
-    "_is_post_cutoff_hourly",
-    "_local_date_for_api_datetime",
-    "_local_date_key",
-    "_months_match",
-    "_normalize_api_datetime_key",
-    "_numeric_tariff_map",
-    "_numeric_tariff_value",
-    "_parse_api_datetime",
-    "_provider_coverage",
-    "_provider_electricity_costs",
-    "_provider_tariff_dates_for_local_day",
-    "_reconcile_current_month_variable_cost",
-    "_split_at_provider_coverage",
-    "_stat_start_datetime",
-    "_unavailable_tariff_coverage",
-    "_usage_and_variable_cost",
-    "_used_local_dates",
-    "_year_to_date_variable_cost",
 ]

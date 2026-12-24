@@ -11,10 +11,15 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import CURRENCY_EURO, UnitOfEnergy, UnitOfVolume
+from homeassistant.const import (
+    CURRENCY_EURO,
+    EntityCategory,
+    UnitOfEnergy,
+    UnitOfVolume,
+)
 from homeassistant.util import dt as dt_util
 
-from .coordinator import _normalize_api_datetime_key
+from .time_utils import normalize_api_datetime_key
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -36,7 +41,7 @@ def _current_hour_price(data_key: str) -> Callable[[Mapping[str, Any]], float | 
     """Factory returning a value function for current hourly price."""
 
     def _value(data: Mapping[str, Any]) -> float | None:
-        current_hour_str = _normalize_api_datetime_key(dt_util.utcnow().isoformat())
+        current_hour_str = normalize_api_datetime_key(dt_util.utcnow().isoformat())
         prices = data.get(data_key, {})
         if current_hour_str in prices:
             return round(prices[current_hour_str] / 100.0, 4)
@@ -196,6 +201,18 @@ def _gas_month_total_cost_attrs(data: Mapping[str, Any]) -> dict[str, Any]:
     attrs["tariff_coverage"] = data.get("gas_tariff_coverage")
     attrs["fixed_cost_source"] = data.get("gas_fixed_cost_source")
     return attrs
+
+
+def _predicted_annual_settlement_attrs(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Build attributes for ANWB's predicted annual settlement."""
+    return {
+        "sign_convention": "as reported by ANWB, unverified",
+        "settlement_date": data.get("settlement_date"),
+        "settlement_status": data.get("settlement_status"),
+        "remaining_billing_months": data.get("remaining_billing_months"),
+        "monthly_instalment": data.get("monthly_instalment"),
+        "proposed_monthly_instalment": data.get("proposed_monthly_instalment"),
+    }
 
 
 _MODERN_SENSOR_TYPES: tuple[ANWBSensorEntityDescription, ...] = (
@@ -406,6 +423,19 @@ _MODERN_SENSOR_TYPES: tuple[ANWBSensorEntityDescription, ...] = (
         is_gas=True,
         value_fn=_current_hour_price("gas_prices_today"),
         attributes_fn=_price_attrs("gas_prices_today"),
+    ),
+    ANWBSensorEntityDescription(
+        key="last_meter_reading_received",
+        translation_key="last_meter_reading_received",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    ANWBSensorEntityDescription(
+        key="predicted_annual_settlement",
+        translation_key="predicted_annual_settlement",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement=CURRENCY_EURO,
+        attributes_fn=_predicted_annual_settlement_attrs,
     ),
 )
 
