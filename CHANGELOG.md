@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.6.0](https://github.com/adrighem/ha-anwb-energie/compare/v1.5.2...v1.6.0) (2026-12-24)
+
+
+### Features
+
+* account sensors, v1 tariffs in aligned windows, coordinator split ([937b65b](https://github.com/adrighem/ha-anwb-energie/commit/937b65bbcc40113c885f9ec3218b7eac3dc09afb))
+* add last meter reading and predicted annual settlement sensors ([13c8253](https://github.com/adrighem/ha-anwb-energie/commit/13c8253a47db94305b738a9092fb9b10fe78a966))
+* allow a single config entry, checked when the flow starts ([46a5639](https://github.com/adrighem/ha-anwb-energie/commit/46a56391a77c947c21593b997249a0ba181aee87))
+* fetch tariffs from v1 in exactly aligned windows of up to 8 days ([13c8253](https://github.com/adrighem/ha-anwb-energie/commit/13c8253a47db94305b738a9092fb9b10fe78a966))
+* sign in through ANWB's new OneWelcome login ([fbd7018](https://github.com/adrighem/ha-anwb-energie/commit/fbd7018d7e17345ed4be31df56ed0c9e79c3eeb5))
+* sign in through ANWB's new OneWelcome login ([46a5639](https://github.com/adrighem/ha-anwb-energie/commit/46a56391a77c947c21593b997249a0ba181aee87))
+
+
+### Bug Fixes
+
+* drop yesterday's hourly prices after midnight ([13c8253](https://github.com/adrighem/ha-anwb-energie/commit/13c8253a47db94305b738a9092fb9b10fe78a966))
+* fall back to cached hourly gas tariffs when a request fails ([13c8253](https://github.com/adrighem/ha-anwb-energie/commit/13c8253a47db94305b738a9092fb9b10fe78a966))
+* log a constant for the OAuth error instead of response data ([3252f6c](https://github.com/adrighem/ha-anwb-energie/commit/3252f6c5c76ca41387993a0fb9d2dca63a2e6abb))
+* log only the standard OAuth error code of a refused login ([2790386](https://github.com/adrighem/ha-anwb-energie/commit/279038654b99a6af6ce563163c913e825114a088))
+* refuse a token response that cannot be refreshed later ([46a5639](https://github.com/adrighem/ha-anwb-energie/commit/46a56391a77c947c21593b997249a0ba181aee87))
+* report a refused login code, an unreachable login and an already configured account as separate outcomes ([46a5639](https://github.com/adrighem/ha-anwb-energie/commit/46a56391a77c947c21593b997249a0ba181aee87))
+* report fixed and total costs as unavailable instead of using generic constants ([13c8253](https://github.com/adrighem/ha-anwb-energie/commit/13c8253a47db94305b738a9092fb9b10fe78a966))
+* retry the Kraken token exchange for a freshly issued access token ([e377770](https://github.com/adrighem/ha-anwb-energie/commit/e377770537b84a5c5a371167f6a8ac666670523a))
+* stop shadowing Home Assistant's coordinator refresh method ([78ca125](https://github.com/adrighem/ha-anwb-energie/commit/78ca125e6d483c7348ba32f9c225855995f3b245)), closes [#44](https://github.com/adrighem/ha-anwb-energie/issues/44)
+
 ## [1.5.2](https://github.com/adrighem/ha-anwb-energie/compare/v1.5.1...v1.5.2) (2026-12-04)
 
 
