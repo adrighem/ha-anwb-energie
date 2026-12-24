@@ -3,27 +3,39 @@
     "step": {
       "user": {
         "title": "Koppel ANWB Energie Account",
-        "description": "Open de volgende link om in te loggen op je ANWB Energie Account:\n\n[Login openen]({auth_url})\n\nNa het inloggen word je doorgestuurd naar een lege pagina of een foutpagina. Kopieer de **volledige URL** uit de adresbalk van je browser en plak deze hieronder.",
+        "description": "ANWB stuurt de browser naar een adres dat alleen de ANWB-app kan openen. Daarom moet je het adres uit de ontwikkelaarstools van de browser kopiëren. Die moeten open staan voordat je inlogt:\n\n1. Open een nieuw browsertabblad op een computer, druk op F12 en kies het tabblad **Netwerk** (Network).\n2. Klik met de rechtermuisknop op deze link, kopieer het adres en open het in dat tabblad: [ANWB-login]({auth_url})\n3. Log in. De pagina blijft daarna \"We zijn je gegevens aan het controleren\" tonen. Dat klopt; sluit de melding over het openen van een applicatie als die verschijnt.\n4. Klik in de netwerklijst met de rechtermuisknop op de rode regel die begint met `authorizationredirect` en kies **Kopiëren** > **URL kopiëren** (Copy > Copy URL).\n5. Plak het hieronder en verzend meteen: het adres werkt nog maar kort nadat je bent ingelogd.\n\nGeen computer bij de hand? [Gebruik de oude ANWB-login]({legacy_auth_url}) en plak het adres van de lege pagina of foutpagina waar die op eindigt. ANWB faseert die login uit.",
         "data": {
-          "auth_code_url": "Doorgestuurde URL"
+          "auth_code_url": "Adres"
         },
         "data_description": {
-          "auth_code_url": "Plak de volledige URL beginnend met https://login.anwb.nl/... uit de adresbalk van je browser."
+          "auth_code_url": "Het begint met nl.anwb.energy://authorizationredirect en bevat eenmalige logingegevens: deel het met niemand."
         }
       },
       "reauth_confirm": {
-        "title": "ANWB Energie Account Opnieuw Authenticeren",
-        "description": "Je ANWB Energie Account authenticatie is verlopen of ongeldig. Open de volgende link om opnieuw in te loggen:\n\n[Login openen]({auth_url})\n\nNa het inloggen word je doorgestuurd naar een lege pagina of een foutpagina. Kopieer de **volledige URL** uit de adresbalk van je browser en plak deze hieronder.",
+        "title": "ANWB Energie Account opnieuw authenticeren",
+        "description": "Je ANWB Energie Account login is verlopen of ongeldig. ANWB stuurt de browser naar een adres dat alleen de ANWB-app kan openen. Daarom moet je het adres uit de ontwikkelaarstools van de browser kopiëren. Die moeten open staan voordat je inlogt:\n\n1. Open een nieuw browsertabblad op een computer, druk op F12 en kies het tabblad **Netwerk** (Network).\n2. Klik met de rechtermuisknop op deze link, kopieer het adres en open het in dat tabblad: [ANWB-login]({auth_url})\n3. Log in. De pagina blijft daarna \"We zijn je gegevens aan het controleren\" tonen. Dat klopt; sluit de melding over het openen van een applicatie als die verschijnt.\n4. Klik in de netwerklijst met de rechtermuisknop op de rode regel die begint met `authorizationredirect` en kies **Kopiëren** > **URL kopiëren** (Copy > Copy URL).\n5. Plak het hieronder en verzend meteen: het adres werkt nog maar kort nadat je bent ingelogd.\n\nGeen computer bij de hand? [Gebruik de oude ANWB-login]({legacy_auth_url}) en plak het adres van de lege pagina of foutpagina waar die op eindigt. ANWB faseert die login uit.",
         "data": {
-          "auth_code_url": "Doorgestuurde URL"
+          "auth_code_url": "Adres"
         },
         "data_description": {
-          "auth_code_url": "Plak de volledige URL beginnend met https://login.anwb.nl/... uit de adresbalk van je browser."
+          "auth_code_url": "Het begint met nl.anwb.energy://authorizationredirect en bevat eenmalige logingegevens: deel het met niemand."
+        }
+      },
+      "copy_address": {
+        "title": "Log opnieuw in met de ontwikkelaarstools open",
+        "description": "Dat is het adres van de wachtpagina. Het adres dat Home Assistant nodig heeft wordt alleen vastgelegd als de ontwikkelaarstools open staan voordat je inlogt. Je moet dus nog één keer inloggen:\n\n1. Open een nieuw browsertabblad op een computer, druk op F12 en kies het tabblad **Netwerk** (Network).\n2. Klik met de rechtermuisknop op deze link, kopieer het adres en open het in dat tabblad: [ANWB-login]({auth_url})\n3. Log in. De pagina blijft daarna \"We zijn je gegevens aan het controleren\" tonen. Dat klopt; sluit de melding over het openen van een applicatie als die verschijnt.\n4. Klik in de netwerklijst met de rechtermuisknop op de rode regel die begint met `authorizationredirect` en kies **Kopiëren** > **URL kopiëren** (Copy > Copy URL).\n5. Plak het hieronder en verzend meteen: het adres werkt nog maar kort nadat je bent ingelogd.\n\nGeen computer bij de hand? [Gebruik de oude ANWB-login]({legacy_auth_url}) en plak het adres van de lege pagina of foutpagina waar die op eindigt. ANWB faseert die login uit.",
+        "data": {
+          "auth_code_url": "Gekopieerd adres"
+        },
+        "data_description": {
+          "auth_code_url": "Het begint met nl.anwb.energy://authorizationredirect en bevat eenmalige logingegevens: deel het met niemand."
         }
       }
     },
     "error": {
-      "invalid_auth": "Ongeldige authenticatie-URL of tokenuitwisseling mislukt."
+      "invalid_auth": "Dat is niet het adres waar deze login op eindigt. Gebruik de loginlink hierboven en plak het adres van diezelfde login.",
+      "token_exchange_failed": "ANWB accepteerde de logincode niet. Die werkt maar kort na het inloggen, en maar één keer. Log opnieuw in via de loginlink, kopieer het nieuwe adres en verzend het meteen.",
+      "cannot_connect": "De ANWB-login was niet bereikbaar om de code te controleren. Probeer het zo opnieuw."
     },
     "abort": {
       "already_configured": "Account is al geconfigureerd",

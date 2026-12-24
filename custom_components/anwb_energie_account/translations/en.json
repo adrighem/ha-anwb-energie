@@ -5,28 +5,40 @@
             "reauth_successful": "Re-authentication was successful"
         },
         "error": {
-            "invalid_auth": "Invalid authentication URL or failed to exchange token."
+            "invalid_auth": "That is not the address this login ends on. Use the login link above and paste the address from that same login.",
+            "token_exchange_failed": "ANWB did not accept the login code. It only works for a short time after signing in, and only once. Sign in again through the login link, then copy and submit the new address straight away.",
+            "cannot_connect": "Could not reach the ANWB login to check the code. Try again in a moment."
         },
         "step": {
             "reauth_confirm": {
                 "data": {
-                    "auth_code_url": "Redirected URL"
+                    "auth_code_url": "Address"
                 },
                 "data_description": {
-                    "auth_code_url": "Paste the entire URL starting with the ANWB login domain from your browser's address bar."
+                    "auth_code_url": "It starts with nl.anwb.energy://authorizationredirect and contains one-time login data: do not share it."
                 },
-                "description": "Your ANWB Energie Account authentication has expired or is invalid. Please open the following link to log in again:\n\n[Open Login]({auth_url})\n\nAfter logging in, you will be redirected to a blank page or an error page. Copy the **entire URL** from your browser's address bar and paste it below.",
+                "description": "Your ANWB Energie Account login has expired or is invalid. ANWB sends the browser to an address that only its app can open, so the address has to be copied from the browser's developer tools. Those must be open before you sign in:\n\n1. Open a new browser tab on a computer, press F12 and choose the **Network** tab.\n2. Right-click this link, copy its address and open it in that tab: [ANWB login]({auth_url})\n3. Sign in. The page then keeps saying \"We zijn je gegevens aan het controleren\". That is expected; close the pop-up about opening an application if one appears.\n4. In the Network list, right-click the red line that starts with `authorizationredirect` and choose **Copy** > **Copy URL**.\n5. Paste it below and submit straight away: the address stops working shortly after you sign in.\n\nNo computer at hand? [Use the old ANWB login]({legacy_auth_url}) instead and paste the address of the blank or error page it ends on. ANWB is phasing that login out.",
                 "title": "Reauthenticate ANWB Energie Account"
             },
             "user": {
                 "data": {
-                    "auth_code_url": "Redirected URL"
+                    "auth_code_url": "Address"
                 },
                 "data_description": {
-                    "auth_code_url": "Paste the entire URL starting with the ANWB login domain from your browser's address bar."
+                    "auth_code_url": "It starts with nl.anwb.energy://authorizationredirect and contains one-time login data: do not share it."
                 },
-                "description": "Please open the following link to log in to your ANWB Energie Account:\n\n[Open Login]({auth_url})\n\nAfter logging in, you will be redirected to a blank page or an error page. Copy the **entire URL** from your browser's address bar and paste it below.",
+                "description": "ANWB sends the browser to an address that only its app can open, so the address has to be copied from the browser's developer tools. Those must be open before you sign in:\n\n1. Open a new browser tab on a computer, press F12 and choose the **Network** tab.\n2. Right-click this link, copy its address and open it in that tab: [ANWB login]({auth_url})\n3. Sign in. The page then keeps saying \"We zijn je gegevens aan het controleren\". That is expected; close the pop-up about opening an application if one appears.\n4. In the Network list, right-click the red line that starts with `authorizationredirect` and choose **Copy** > **Copy URL**.\n5. Paste it below and submit straight away: the address stops working shortly after you sign in.\n\nNo computer at hand? [Use the old ANWB login]({legacy_auth_url}) instead and paste the address of the blank or error page it ends on. ANWB is phasing that login out.",
                 "title": "Link ANWB Energie Account"
+            },
+            "copy_address": {
+                "title": "Sign in again with developer tools open",
+                "description": "That is the address of the waiting page. The address Home Assistant needs is only recorded when the developer tools are open before you sign in, so the login has to be done once more:\n\n1. Open a new browser tab on a computer, press F12 and choose the **Network** tab.\n2. Right-click this link, copy its address and open it in that tab: [ANWB login]({auth_url})\n3. Sign in. The page then keeps saying \"We zijn je gegevens aan het controleren\". That is expected; close the pop-up about opening an application if one appears.\n4. In the Network list, right-click the red line that starts with `authorizationredirect` and choose **Copy** > **Copy URL**.\n5. Paste it below and submit straight away: the address stops working shortly after you sign in.\n\nNo computer at hand? [Use the old ANWB login]({legacy_auth_url}) instead and paste the address of the blank or error page it ends on. ANWB is phasing that login out.",
+                "data": {
+                    "auth_code_url": "Copied address"
+                },
+                "data_description": {
+                    "auth_code_url": "It starts with nl.anwb.energy://authorizationredirect and contains one-time login data: do not share it."
+                }
             }
         }
     },

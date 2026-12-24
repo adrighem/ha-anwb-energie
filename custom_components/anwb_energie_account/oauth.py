@@ -7,23 +7,26 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_entry_oauth2_flow
 
-from .const import OAUTH2_AUTHORIZE, OAUTH2_TOKEN
+from .login_providers import AKAMAI, LoginProvider
 
 
 class ANWBEnergieAccountImplementation(
     config_entry_oauth2_flow.LocalOAuth2ImplementationWithPkce
 ):
-    """ANWB Energie Account OAuth2 implementation."""
+    """ANWB Energie Account OAuth2 implementation for one login provider."""
 
-    def __init__(self, hass: HomeAssistant, domain: str, client_id: str) -> None:
+    def __init__(
+        self, hass: HomeAssistant, domain: str, provider: LoginProvider = AKAMAI
+    ) -> None:
         """Initialize OAuth2 implementation."""
         super().__init__(
             hass,
             domain,
-            client_id,
-            OAUTH2_AUTHORIZE,
-            OAUTH2_TOKEN,
+            provider.client_id,
+            provider.authorize_url,
+            provider.token_url,
         )
+        self._provider = provider
 
     @property
     def name(self) -> str:
@@ -33,9 +36,7 @@ class ANWBEnergieAccountImplementation(
     @property
     def redirect_uri(self) -> str:
         """Return the redirect uri."""
-        return (
-            "https://login.anwb.nl/49acae90-1d8b-46a5-943a-33da44624219/login/callback"
-        )
+        return self._provider.redirect_uri
 
     @property
     def extra_authorize_data(self) -> dict[str, Any]:
