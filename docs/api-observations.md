@@ -265,8 +265,9 @@ python scripts/anwb_api_probe.py login-url
 
 Add `--provider onewelcome` to log in through OneWelcome instead of Akamai.
 That login ends on an `nl.anwb.energy://authorizationredirect?...` address
-which no browser can open: copy it from the address bar or, when the browser
-hides it, from the failed request in the developer tools' network tab.
+which no browser can open or show in the address bar. Open the developer
+tools' network tab before signing in, in the same tab, and copy the address
+from the failed `authorizationredirect` request.
 
 Open the printed login URL, then run:
 
