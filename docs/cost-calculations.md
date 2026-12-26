@@ -32,6 +32,10 @@ statistics of the same year are reused, or the calculation below is used.
 The `cost_source` attribute shows `kraken_statistics` or `calculated`. Gas
 always uses the calculation below.
 
+These statistics price every hour, book net metering as a refund against
+import kWh, include the account's real fixed charges, and switch export to
+market prices on 1 January 2027 by themselves.
+
 ## Fixed charges reported by ANWB
 
 The fixed-charge and combined-total entities that existing installations still
@@ -92,6 +96,38 @@ EUR/kWh refund rate:
 A credit far above any per-kWh price (for example EUR 9.07 for 2.55 kWh in
 issue #29) is real provider accounting: the refund is tied to import kWh, not
 to the few exported kWh.
+
+### Why the export credit differs from the ANWB app
+
+Import costs match the ANWB app per month. The export credit does not, for
+contracts with net metering (saldering, until 1 January 2027):
+
+- Both pay the market value of every exported kWh.
+- The net-metering part (energy tax plus purchasing fee, about € 0.13 per kWh
+  in 2026) is paid by the app per exported kWh, in the month of export. ANWB's
+  billing figures, which this integration uses, pay it per imported kWh, in
+  the month of import.
+- Per month the two therefore differ by about (import kWh minus export kWh)
+  times that amount: the integration shows a higher credit in months with
+  more import than export, typically winter, and a lower one in summer.
+- Over a year the totals are equal when import is at least as large as
+  export. With more export than import, the app also pays the net-metering
+  part on the surplus, which billing values at market price only. The app
+  marks its figure as an estimate until the annual settlement.
+
+Checked against one account for all months of 2026: import identical, export
+credit differing exactly by this rule. From 1 January 2027 net metering ends
+and both show the market value.
+
+### When net metering ends
+
+The export statistic and the calculated export values apply all-in tariffs to
+exported kWh through 31 December 2026. Starting 1 January 2027, when the Dutch
+net-metering scheme ([salderingsregeling][net-metering]) ends, export
+calculations switch to the bare market price (`marktprijs`).
+
+Historical recorder statistics created before upgrading retain the calculation
+applied at insertion time and are not retroactively rewritten.
 
 ## What the integration calculates
 
@@ -356,6 +392,12 @@ State template:
   is incomplete, the source cost entity and the Template Helper are
   unavailable instead of treating the missing tariff as €0.
 - Zero and negative tariffs are valid.
+- Home Assistant is assumed to run in the `Europe/Amsterdam` time zone. ANWB's
+  account cache returns cost figures only for requests aligned to Amsterdam
+  midnight. In other time zones it returns none, so the fixed and total cost
+  sensors depend on Kraken's cost statistics alone and are otherwise
+  unavailable. Kraken provides these for electricity only, so the gas fixed
+  and total cost sensors stay unavailable.
 - Calculated export value uses the electricity all-in tariff until 2027. Under
   annual saldering it is not the final compensation on the provider's annual
   settlement. Provider statistics book the net-metering refund per month
@@ -377,3 +419,5 @@ State template:
 - The visible source entities are rounded to cents. A helper based on those
   states can differ slightly from calculations that retain full internal
   precision.
+
+[net-metering]: https://www.rijksoverheid.nl/themas/klimaat-milieu-en-natuur/energie-thuis/salderingsregeling
